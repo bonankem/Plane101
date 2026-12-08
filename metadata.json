@@ -1,0 +1,6 @@
+{
+  "name": "AeroHorizon Flight",
+  "description": "Realistic 3D flight simulator featuring four distinct aircraft, dynamic weather systems, cockpit and exterior camera views, and aerodynamic flight physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
