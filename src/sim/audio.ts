@@ -295,11 +295,11 @@ export class FlightAudioEngine {
 
     if (this.jetRoarFilter && this.jetRoarGain && this.jetSpoolOsc && this.jetSpoolGain) {
       if (!isProp) {
-        const afterburner = spec.id === 'falcon' && thr > 0.9 ? 1.45 : 1.0;
+        const afterburner = (spec.base ?? spec.id) === 'falcon' && thr > 0.9 ? 1.45 : 1.0;
         this.jetRoarFilter.frequency.setTargetAtTime((140 + thr * 420) * afterburner, t, 0.12);
         this.jetRoarGain.gain.setTargetAtTime((0.14 + thr * 0.42) * afterburner * crashedMute, t, 0.12);
 
-        const spoolFreq = spec.id === 'airliner' ? 420 + thr * 460 : 540 + thr * 680;
+        const spoolFreq = (spec.base ?? spec.id) === 'airliner' ? 420 + thr * 460 : 540 + thr * 680;
         this.jetSpoolOsc.frequency.setTargetAtTime(spoolFreq, t, 0.18);
         this.jetSpoolGain.gain.setTargetAtTime((0.012 + thr * 0.032) * crashedMute, t, 0.15);
       } else {
@@ -393,6 +393,101 @@ export class FlightAudioEngine {
     bg.connect(this.masterGain);
     boom.start(t);
     boom.stop(t + (fatal ? 0.6 : 0.3));
+  }
+
+  /** Short cannon burst. */
+  public playGun() {
+    if (!this.ctx || !this.enabled || !this.masterGain || !this.brownBuffer) return;
+    const t = this.ctx.currentTime;
+    const n = this.ctx.createBufferSource();
+    n.buffer = this.brownBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = 900;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.28, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    n.connect(f);
+    f.connect(g);
+    g.connect(this.masterGain);
+    n.start(t);
+    n.stop(t + 0.08);
+  }
+
+  /** Missile launch whoosh. */
+  public playMissile() {
+    if (!this.ctx || !this.enabled || !this.masterGain || !this.brownBuffer) return;
+    const t = this.ctx.currentTime;
+    const n = this.ctx.createBufferSource();
+    n.buffer = this.brownBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'highpass';
+    f.frequency.setValueAtTime(300, t);
+    f.frequency.exponentialRampToValueAtTime(2400, t + 1.1);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.5, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+    n.connect(f);
+    f.connect(g);
+    g.connect(this.masterGain);
+    n.start(t);
+    n.stop(t + 1.25);
+  }
+
+  /** Big fireball: sub-bass thump, long rumble, then crackle of burning wreckage. */
+  public playExplosion(scale: number, water: boolean) {
+    if (!this.ctx || !this.enabled || !this.masterGain || !this.brownBuffer) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const dur = water ? 1.6 : 3.4;
+
+    const rumble = ctx.createBufferSource();
+    rumble.buffer = this.brownBuffer;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(water ? 1800 : 1100, t);
+    lp.frequency.exponentialRampToValueAtTime(70, t + dur);
+    const rg = ctx.createGain();
+    rg.gain.setValueAtTime(Math.min(1, 0.9 * scale), t);
+    rg.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    rumble.connect(lp);
+    lp.connect(rg);
+    rg.connect(this.masterGain);
+    rumble.start(t);
+    rumble.stop(t + dur + 0.05);
+
+    const boom = ctx.createOscillator();
+    const bg = ctx.createGain();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(82, t);
+    boom.frequency.exponentialRampToValueAtTime(16, t + 1.5);
+    bg.gain.setValueAtTime(0.95, t);
+    bg.gain.exponentialRampToValueAtTime(0.001, t + 1.6);
+    boom.connect(bg);
+    bg.connect(this.masterGain);
+    boom.start(t);
+    boom.stop(t + 1.7);
+
+    if (!water) {
+      // Delayed secondary fuel blast + crackle
+      for (const [delay, gain] of [[0.9, 0.5], [2.1, 0.3]] as Array<[number, number]>) {
+        const n = ctx.createBufferSource();
+        n.buffer = this.brownBuffer;
+        const f = ctx.createBiquadFilter();
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(700, t + delay);
+        f.frequency.exponentialRampToValueAtTime(80, t + delay + 1.1);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.setValueAtTime(gain, t + delay);
+        g.gain.exponentialRampToValueAtTime(0.001, t + delay + 1.1);
+        n.connect(f);
+        f.connect(g);
+        g.connect(this.masterGain);
+        n.start(t + delay);
+        n.stop(t + delay + 1.2);
+      }
+    }
   }
 
   public playWaypointChime() {

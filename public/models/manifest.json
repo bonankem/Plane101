@@ -1,0 +1,11 @@
+{
+  "models": {
+    "cyberjet": {
+      "url": "/models/cyber-phantom-x10.glb",
+      "yawDeg": 180,
+      "span": 15,
+      "afterburnerZ": 7.4,
+      "credit": "Cyber Combat Fighter Jet (Model No-10), user-supplied"
+    }
+  }
+}

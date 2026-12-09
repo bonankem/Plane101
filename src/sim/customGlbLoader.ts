@@ -3,7 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 const loader = new GLTFLoader();
 
-export async function loadCustomGlbModel(objectUrl: string): Promise<THREE.Group> {
+export async function loadCustomGlbModel(objectUrl: string, targetSpan = 12.2): Promise<THREE.Group> {
   const gltf = await loader.loadAsync(objectUrl);
   const loadedRoot = gltf.scene || gltf.scenes[0];
   if (!loadedRoot) {
@@ -19,7 +19,6 @@ export async function loadCustomGlbModel(objectUrl: string): Promise<THREE.Group
   box.getCenter(center);
 
   const maxSpan = Math.max(size.x, size.y, size.z, 0.001);
-  const targetSpan = 12.2;
   const scaleFactor = targetSpan / maxSpan;
 
   loadedRoot.position.sub(center);
@@ -39,6 +38,17 @@ export async function loadCustomGlbModel(objectUrl: string): Promise<THREE.Group
       const mesh = obj as THREE.Mesh;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      // Tame mirror-like PBR values so imported planes don't glare under the bright environment map
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        const std = m as THREE.MeshStandardMaterial;
+        if (!std.isMeshStandardMaterial) continue;
+        std.roughness = Math.max(std.roughness, 0.5);
+        std.metalness = Math.min(std.metalness, 0.55);
+        std.envMapIntensity = 0.5;
+        const phys = m as THREE.MeshPhysicalMaterial;
+        if (phys.isMeshPhysicalMaterial) phys.clearcoat = Math.min(phys.clearcoat, 0.2);
+      }
     }
   });
 

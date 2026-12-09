@@ -3,19 +3,36 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ControlDock } from './components/ControlDock';
 import { FlightHUD } from './components/FlightHUD';
 import { FlightMap } from './components/FlightMap';
 import { FlightViewport } from './components/FlightViewport';
 import { OnboardingSetupModal } from './components/OnboardingSetupModal';
+import { HelpOverlay } from './components/HelpOverlay';
+import { MissionResult, MissionResultModal } from './components/MissionResultModal';
+import { TutorialCoach } from './components/TutorialCoach';
+import { AlarmPanel } from './components/AlarmPanel';
+import { AlarmSound, computeAlarms } from './sim/alarms';
+import { dailyChallenge, landingMeetsChallenge, todayKey } from './sim/challenges';
+import { RadioLine, speak, stopSpeech } from './sim/atc';
+import {
+  loadProgress,
+  landingReward,
+  PASSENGER_REWARD,
+  Progress,
+  raceReward,
+  saveProgress,
+  applyGrade,
+  pilotGrade,
+  gradeInfo,
+} from './sim/progression';
 import { AIRCRAFT_BY_ID } from './data/aircraft';
 import { SCENE_BY_ID } from './data/scenes';
 import { WEATHER_BY_ID } from './data/weather';
 import {
   AircraftId,
   CameraViewMode,
-  CustomAircraftMeta,
   FlightMode,
   FlightTelemetry,
   LandingEvaluation,
@@ -74,32 +91,42 @@ const INITIAL_TELEMETRY: FlightTelemetry = {
   playerZ: 215,
   aiPlanes: [],
   lastLandingGrade: null,
+  fuelPct: 100,
+  fuelKg: 0,
+  engineFailed: false,
+  autopilotOn: false,
 };
+
+const HUD_MIN_KEY = 'aerohorizon_hud_minimal_v1';
 
 const CAMERA_ORDER: CameraViewMode[] = ['cockpit', 'chase', 'orbit', 'wingman'];
 
 function defaultSpawnForMode(mode: FlightMode): SpawnLocation {
   if (mode === 'passenger') return 'apron_gate';
   if (mode === 'race') return 'race_grid';
-  return 'cruise';
+  return 'cruise'; // cruise + dogfight start airborne
 }
 
+// ?preview=1&scene=alpine&weather=fog&time=dusk&mode=race&plane=baron&cam=orbit
+// launches straight into a scene with the UI hidden (used to capture the hangar preview images).
+const QP = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+const PREVIEW = QP.get('preview') === '1';
+
 export default function App() {
-  const [aircraftId, setAircraftId] = useState<AircraftId>('skyhawk');
-  const [customAircraft, setCustomAircraft] = useState<CustomAircraftMeta | null>(null);
+  const [aircraftId, setAircraftId] = useState<AircraftId>((PREVIEW && (QP.get('plane') as AircraftId)) || 'skyhawk');
   const [customModelError, setCustomModelError] = useState<string | null>(null);
-  const [sceneId, setSceneId] = useState<SceneId>('city');
-  const [weatherId, setWeatherId] = useState<WeatherId>('clear');
-  const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('day');
-  const [cameraView, setCameraView] = useState<CameraViewMode>('chase');
-  const [flightMode, setFlightMode] = useState<FlightMode>('passenger');
-  const [showOnboarding, setShowOnboarding] = useState(true);
+  const [sceneId, setSceneId] = useState<SceneId>((PREVIEW && (QP.get('scene') as SceneId)) || 'city');
+  const [weatherId, setWeatherId] = useState<WeatherId>((PREVIEW && (QP.get('weather') as WeatherId)) || 'clear');
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>((PREVIEW && (QP.get('time') as TimeOfDay)) || 'day');
+  const [cameraView, setCameraView] = useState<CameraViewMode>((PREVIEW && (QP.get('cam') as CameraViewMode)) || 'chase');
+  const [flightMode, setFlightMode] = useState<FlightMode>((PREVIEW && (QP.get('mode') as FlightMode)) || 'passenger');
+  const [showOnboarding, setShowOnboarding] = useState(!PREVIEW);
   const [hasLaunchedOnce, setHasLaunchedOnce] = useState(false);
   const [mapExpanded, setMapExpanded] = useState(false);
   const [waypoints, setWaypoints] = useState<Array<{ x: number; z: number }>>([]);
 
   const [spawnTrigger, setSpawnTrigger] = useState<{ location: SpawnLocation; nonce: number }>({
-    location: 'apron_gate',
+    location: PREVIEW ? defaultSpawnForMode((QP.get('mode') as FlightMode) || 'passenger') : 'apron_gate',
     nonce: 1,
   });
 
@@ -112,8 +139,27 @@ export default function App() {
   const [showTouchYoke, setShowTouchYoke] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [hudMinimal, setHudMinimal] = useState(() => localStorage.getItem(HUD_MIN_KEY) === '1');
+  const [progress, setProgress] = useState<Progress>(() => loadProgress());
+  const [tutorialActive, setTutorialActive] = useState(false);
+  const [tutorialStep, setTutorialStep] = useState(0);
+  const [missionResult, setMissionResult] = useState<MissionResult | null>(null);
+  const awardedNonceRef = useRef(0);
+  const [radio, setRadio] = useState<RadioLine[]>([]);
+  const [challengeToast, setChallengeToast] = useState<string | null>(null);
+  const audioRef = useRef(false);
+  const telRef = useRef<FlightTelemetry>(INITIAL_TELEMETRY);
+  const prevTelRef = useRef<FlightTelemetry>(INITIAL_TELEMETRY);
+  const approachCalledRef = useRef(false);
+  const challenge = dailyChallenge();
+  const challengeDone = progress.dailyDone === todayKey();
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
 
   const [telemetry, setTelemetry] = useState<FlightTelemetry>(INITIAL_TELEMETRY);
+  const alarms = useMemo(() => computeAlarms(telemetry, flightMode), [telemetry, flightMode]);
+  const alarmSoundRef = useRef<AlarmSound | null>(null);
   const [recentLandingBanner, setRecentLandingBanner] = useState<LandingEvaluation | null>(null);
   const [landingHistory, setLandingHistory] = useState<LandingEvaluation[]>(() => {
     try {
@@ -126,11 +172,66 @@ export default function App() {
 
   const virtualControlRef = useRef({ pitch: 0, roll: 0, yaw: 0 });
   const bannerTimeoutRef = useRef<number | null>(null);
-  const prevCustomUrlRef = useRef<string | null>(null);
 
   const handleVirtualControl = useCallback((pitch: number, roll: number, yaw: number) => {
     virtualControlRef.current = { pitch, roll, yaw };
   }, []);
+
+  const updateProgress = useCallback((fn: (p: Progress) => Progress) => {
+    const prev = progressRef.current;
+    const next = applyGrade(fn(prev));
+    progressRef.current = next;
+    saveProgress(next);
+    setProgress(next);
+    const before = pilotGrade(prev.stats);
+    const after = pilotGrade(next.stats);
+    if (after > before) {
+      const g = gradeInfo(after);
+      setChallengeToast(`Pilot grade ${after}: ${g.name} — ${AIRCRAFT_BY_ID[g.aircraft].name} unlocked!`);
+    }
+  }, []);
+
+  const bumpStats = useCallback(
+    (delta: Partial<Record<keyof Progress['stats'], number>>) => {
+      updateProgress((p) => {
+        const stats = { ...p.stats };
+        (Object.keys(delta) as Array<keyof Progress['stats']>).forEach((k) => {
+          stats[k] += delta[k] ?? 0;
+        });
+        return { ...p, stats };
+      });
+    },
+    [updateProgress],
+  );
+
+  const award = useCallback(
+    (amount: number) => {
+      if (amount <= 0) return;
+      updateProgress((p) => ({ ...p, xp: p.xp + amount, credits: p.credits + amount }));
+    },
+    [updateProgress],
+  );
+
+  const say = useCallback((line: RadioLine) => {
+    setRadio([line]);
+    speak(line, audioRef.current);
+  }, []);
+
+  const completeChallenge = useCallback(
+    (kindMatches: boolean) => {
+      const key = todayKey();
+      if (!kindMatches || progressRef.current.dailyDone === key) return;
+      const c = dailyChallenge(key);
+      updateProgress((p) => ({
+        ...p,
+        xp: p.xp + c.reward,
+        credits: p.credits + c.reward,
+        dailyDone: key,
+      }));
+      setChallengeToast(`Daily challenge complete: ${c.title} (+${c.reward})`);
+    },
+    [updateProgress],
+  );
 
   const handleToggleGear = useCallback(() => {
     setGearDown((prev) => !prev);
@@ -186,48 +287,76 @@ export default function App() {
     [handleRespawn],
   );
 
+  // Dogfights need a fighter: swap non-jets to the Cyber Phantom
+  useEffect(() => {
+    if (flightMode === 'dogfight' && aircraftId !== 'falcon' && aircraftId !== 'cyberjet') {
+      setAircraftId(progress.unlocked.includes('cyberjet') ? 'cyberjet' : 'falcon'); // falcon is the mission loaner
+    }
+    // Leaving dogfight with a loaner you haven't earned: fall back to your best unlocked aircraft
+    if (!PREVIEW && flightMode !== 'dogfight' && !progress.unlocked.includes(aircraftId)) {
+      setAircraftId(progress.unlocked[progress.unlocked.length - 1] ?? 'skyhawk');
+    }
+  }, [flightMode, aircraftId, progress.unlocked]);
+
   const handleLaunchFromBriefing = useCallback(() => {
     setShowOnboarding(false);
     setHasLaunchedOnce(true);
     handleRespawn(defaultSpawnForMode(flightMode));
   }, [flightMode, handleRespawn]);
 
-  const handleSelectAircraft = useCallback((id: AircraftId) => {
-    setAircraftId(id);
-  }, []);
-
-  const handleUploadCustomGlb = useCallback((file: File) => {
-    const ext = file.name.toLowerCase();
-    if (!ext.endsWith('.glb') && !ext.endsWith('.gltf')) {
-      setCustomModelError('Please select a .glb or .gltf 3D aircraft file.');
+  const handleQuickFly = useCallback(() => {
+    if (!progress.tutorialDone) {
+      // First-timers: friendly defaults, runway start, guided first flight.
+      setFlightMode('cruise');
+      setAircraftId('skyhawk');
+      setSceneId('city');
+      setWeatherId('clear');
+      setTimeOfDay('day');
+      setCameraView('chase');
+      setTutorialStep(0);
+      setTutorialActive(true);
+      setShowOnboarding(false);
+      setHasLaunchedOnce(true);
+      handleRespawn('runway');
       return;
     }
-    const objectUrl = URL.createObjectURL(file);
-    if (prevCustomUrlRef.current) {
-      URL.revokeObjectURL(prevCustomUrlRef.current);
-    }
-    prevCustomUrlRef.current = objectUrl;
-    setCustomModelError(null);
-    setCustomAircraft({
-      name: file.name.replace(/\.(glb|gltf)$/i, ''),
-      fileName: file.name,
-      objectUrl,
-      yawOffsetDeg: 0,
-    });
-    setAircraftId('custom');
-  }, []);
+    handleLaunchFromBriefing();
+  }, [progress.tutorialDone, handleRespawn, handleLaunchFromBriefing]);
 
-  const handleRotateCustomGlb = useCallback(() => {
-    setCustomAircraft((prev) =>
-      prev ? { ...prev, yawOffsetDeg: (prev.yawOffsetDeg + 90) % 360 } : prev,
-    );
-  }, []);
+  const handleFinishTutorial = useCallback(() => {
+    setTutorialActive(false);
+    updateProgress((p) => ({ ...p, tutorialDone: true }));
+  }, [updateProgress]);
+
+  const handleSelectAircraft = useCallback(
+    (id: AircraftId) => {
+      const loaner = flightMode === 'dogfight' && id === 'falcon';
+      if (!progress.unlocked.includes(id) && !loaner) return;
+      setAircraftId(id);
+    },
+    [progress.unlocked, flightMode],
+  );
 
   const handleToggleMap = useCallback(() => {
     setMapExpanded((prev) => !prev);
   }, []);
 
   const handleTouchdown = useCallback((evalResult: LandingEvaluation) => {
+    award(landingReward(evalResult));
+    if (evalResult.onRunway) {
+      bumpStats({ landings: 1, smooth: evalResult.grade === 'Butter' || evalResult.grade === 'Smooth' ? 1 : 0 });
+    }
+    completeChallenge(landingMeetsChallenge(dailyChallenge(), evalResult, telRef.current.engineFailed));
+    if (evalResult.onRunway) {
+      const lines: Record<LandingEvaluation['grade'], string> = {
+        Butter: 'Beautiful touchdown. Welcome back.',
+        Smooth: 'Nice landing. Vacate when able.',
+        Firm: 'Firm touchdown, but you are down safe.',
+        Hard: 'That was a hard one. Maintenance will take a look.',
+        Bounce: 'Bounced landing. Please check your aircraft.',
+      };
+      say({ from: 'ATC', text: lines[evalResult.grade] });
+    }
     setRecentLandingBanner(evalResult);
     if (bannerTimeoutRef.current) window.clearTimeout(bannerTimeoutRef.current);
     bannerTimeoutRef.current = window.setTimeout(() => {
@@ -243,19 +372,170 @@ export default function App() {
       }
       return updated;
     });
+  }, [award, bumpStats, completeChallenge, say]);
+
+  // Mission completion → reward + results screen (once per spawn)
+  useEffect(() => {
+    if (telemetry.crashed || awardedNonceRef.current === spawnTrigger.nonce) return;
+    if (flightMode === 'passenger' && telemetry.passengerPhase === 'completed') {
+      awardedNonceRef.current = spawnTrigger.nonce;
+      award(PASSENGER_REWARD);
+      completeChallenge(dailyChallenge().kind === 'charter');
+      bumpStats({ charters: 1 });
+      updateProgress((p) => ({ ...p, flights: p.flights + 1 }));
+      setMissionResult({
+        kind: 'passenger',
+        title: 'Charter complete',
+        reward: PASSENGER_REWARD,
+        lines: [
+          { label: 'Passengers delivered', value: `${telemetry.passengersTotal}` },
+          { label: 'Destination', value: SCENE_BY_ID[sceneId].destAirportName },
+          { label: 'Hull integrity', value: `${Math.round(telemetry.hullHealth)}%` },
+        ],
+      });
+    } else if (flightMode === 'dogfight' && telemetry.combat?.won) {
+      awardedNonceRef.current = spawnTrigger.nonce;
+      const c = telemetry.combat;
+      const hull = Math.round(telemetry.hullHealth);
+      const reward = c.kills * 150 + 300 + Math.round(hull * 2);
+      award(reward);
+      completeChallenge(dailyChallenge().kind === 'dogfight_win');
+      bumpStats({ dogfights: 1, kills: c.kills });
+      updateProgress((p) => ({ ...p, flights: p.flights + 1 }));
+      const mins = Math.floor(c.timeSec / 60);
+      const secs = Math.floor(c.timeSec % 60).toString().padStart(2, '0');
+      setMissionResult({
+        kind: 'dogfight',
+        title: 'Skies cleared',
+        reward,
+        lines: [
+          { label: 'Bandits downed', value: `${c.kills}` },
+          { label: 'Mission time', value: `${String(mins).padStart(2, '0')}:${secs}` },
+          { label: 'Hull integrity', value: `${hull}%` },
+        ],
+      });
+    } else if (flightMode === 'race' && telemetry.raceFinished) {
+      awardedNonceRef.current = spawnTrigger.nonce;
+      const rank = telemetry.raceFinishRank ?? telemetry.raceRank;
+      const reward = raceReward(rank);
+      award(reward);
+      completeChallenge(dailyChallenge().kind === 'race_podium' && rank <= 2);
+      bumpStats({ races: 1, podiums: rank <= 3 ? 1 : 0 });
+      updateProgress((p) => ({ ...p, flights: p.flights + 1 }));
+      const mins = Math.floor(telemetry.raceTimeSec / 60);
+      const secs = (telemetry.raceTimeSec % 60).toFixed(1).padStart(4, '0');
+      setMissionResult({
+        kind: 'race',
+        title: `Finished ${rank}${['st', 'nd', 'rd'][rank - 1] ?? 'th'}`,
+        reward,
+        lines: [
+          { label: 'Gates cleared', value: `${telemetry.totalWaypoints}` },
+          { label: 'Race time', value: `${String(mins).padStart(2, '0')}:${secs}` },
+        ],
+      });
+    }
+  }, [telemetry, flightMode, spawnTrigger.nonce, sceneId, award, bumpStats, updateProgress, completeChallenge]);
+
+  useEffect(() => {
+    setMissionResult(null);
+  }, [spawnTrigger.nonce]);
+
+  // Cockpit alarm tones follow the highest-priority active alarm
+  useEffect(() => {
+    if (!alarmSoundRef.current) alarmSoundRef.current = new AlarmSound();
+    const live = audioEnabled && !showOnboarding && !paused;
+    alarmSoundRef.current.set(alarms.find((a) => a.tone)?.tone ?? null, live);
+  }, [alarms, audioEnabled, showOnboarding, paused]);
+  useEffect(() => () => alarmSoundRef.current?.dispose(), []);
+
+  useEffect(() => {
+    localStorage.setItem(HUD_MIN_KEY, hudMinimal ? '1' : '0');
+  }, [hudMinimal]);
+
+  useEffect(() => {
+    audioRef.current = audioEnabled;
+    if (!audioEnabled) stopSpeech();
+  }, [audioEnabled]);
+
+  useEffect(() => {
+    if (paused) stopSpeech();
+  }, [paused]);
+
+  // Radio captions expire; challenge toast expires
+  useEffect(() => {
+    if (!radio.length) return;
+    const id = window.setTimeout(() => setRadio([]), 6000);
+    return () => window.clearTimeout(id);
+  }, [radio]);
+  useEffect(() => {
+    if (!challengeToast) return;
+    const id = window.setTimeout(() => setChallengeToast(null), 6000);
+    return () => window.clearTimeout(id);
+  }, [challengeToast]);
+
+  // ATC / pilot callouts from telemetry transitions
+  useEffect(() => {
+    const prev = prevTelRef.current;
+    const t = telemetry;
+    telRef.current = t;
+    prevTelRef.current = t;
+    if (showOnboarding || paused) return;
+
+    if (!prev.engineFailed && t.engineFailed) {
+      say({ from: 'PILOT', text: 'Mayday, mayday, mayday. Engine failure. Returning to the field.' });
+      window.setTimeout(() => say({ from: 'ATC', text: 'Roger mayday. Runway is yours. Emergency services standing by.' }), 3500);
+    } else if (prev.fuelPct >= 15 && t.fuelPct < 15 && !t.onGround) {
+      say({ from: 'PILOT', text: 'Low fuel. Request priority handling.' });
+    } else if (prev.fuelPct > 0 && t.fuelPct <= 0 && !t.onGround) {
+      say({ from: 'PILOT', text: 'Flameout. We are out of fuel.' });
+    } else if (flightMode === 'dogfight' && t.combat && prev.combat && t.combat.kills > prev.combat.kills) {
+      say({ from: 'PILOT', text: ['Splash one!', 'Bandit down!', 'Good kill, good kill.'][t.combat.kills % 3] });
+    } else if (flightMode === 'dogfight' && t.combat && prev.combat && t.combat.wave > prev.combat.wave && !t.combat.won) {
+      say({ from: 'ATC', text: 'More bandits inbound. Weapons free.' });
+    } else if (!prev.crashed && t.crashed) {
+      say({ from: 'ATC', text: 'Aircraft down. All emergency crews respond.' });
+    } else if (prev.onGround && !t.onGround && !t.crashed && flightMode !== 'race' && flightMode !== 'dogfight') {
+      say({ from: 'ATC', text: 'Positive rate. Contact departure, good day.' });
+    } else if (flightMode === 'passenger' && prev.passengerPhase === 'boarding' && t.passengerPhase === 'enroute') {
+      say({ from: 'ATC', text: 'Passengers aboard. Cleared for takeoff, runway three six.' });
+    } else if (
+      !t.onGround &&
+      !t.crashed &&
+      t.runwayDistNm < 3.5 &&
+      t.aglFt < 1800 &&
+      t.verticalSpeedFpm < 0 &&
+      !approachCalledRef.current &&
+      flightMode !== 'race' &&
+      flightMode !== 'dogfight'
+    ) {
+      approachCalledRef.current = true; // (dogfight excluded in condition)
+      say({ from: 'ATC', text: 'Cleared to land, runway three six. Wind check on the field.' });
+    }
+    if (t.onGround || t.runwayDistNm > 6) approachCalledRef.current = false;
+  }, [telemetry, showOnboarding, paused, flightMode, say]);
+
+  // Global shortcuts: P pause, H/? help, Esc closes overlays
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
+      if (e.code === 'KeyP') setPaused((p) => !p);
+      else if (e.code === 'KeyH' || e.key === '?') setHelpOpen((o) => !o);
+      else if (e.code === 'KeyU') setHudMinimal((m) => !m);
+      else if (e.code === 'Escape') setHelpOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   useEffect(() => {
     return () => {
       if (bannerTimeoutRef.current) window.clearTimeout(bannerTimeoutRef.current);
-      if (prevCustomUrlRef.current) URL.revokeObjectURL(prevCustomUrlRef.current);
     };
   }, []);
 
-  const aircraft =
-    aircraftId === 'custom' && customAircraft
-      ? { ...AIRCRAFT_BY_ID.custom, name: customAircraft.name }
-      : AIRCRAFT_BY_ID[aircraftId];
+  const aircraft = AIRCRAFT_BY_ID[aircraftId];
   const scene = SCENE_BY_ID[sceneId];
   const weather = WEATHER_BY_ID[weatherId];
   const rotateKts = Math.round(aircraft.stallSpeedMs * 1.94384 * 1.15);
@@ -264,7 +544,7 @@ export default function App() {
     <main className="relative h-screen w-screen overflow-hidden bg-slate-950">
       <FlightViewport
         aircraftId={aircraftId}
-        customAircraft={customAircraft}
+        customAircraft={null}
         sceneId={sceneId}
         weatherId={weatherId}
         timeOfDay={timeOfDay}
@@ -302,12 +582,15 @@ export default function App() {
             cameraView={cameraView}
             flightMode={flightMode}
             showHudReticle={showHudReticle}
+            hudMinimal={hudMinimal}
             showTouchYoke={showTouchYoke}
             onVirtualControl={handleVirtualControl}
             onRespawn={handleRespawn}
             onOpenBriefing={() => setShowOnboarding(true)}
             recentLandingBanner={recentLandingBanner}
           />
+
+          <AlarmPanel alarms={alarms} telemetry={telemetry} />
 
           <FlightMap
             telemetry={telemetry}
@@ -317,6 +600,46 @@ export default function App() {
             expanded={mapExpanded}
             onToggleExpand={handleToggleMap}
           />
+
+          {paused && !missionResult && (
+            <div className="game-panel pointer-events-none absolute top-1/3 left-1/2 z-20 -translate-x-1/2 border border-amber-400/60 bg-slate-950/90 px-8 py-3 text-center">
+              <div className="font-display text-xl font-extrabold tracking-[0.3em] text-amber-300">PAUSED</div>
+              <div className="mt-1 font-mono-hud text-[11px] text-slate-400">P to resume · H for controls</div>
+            </div>
+          )}
+
+          {tutorialActive && (
+            <TutorialCoach
+              telemetry={telemetry}
+              rotateKts={rotateKts}
+              step={tutorialStep}
+              onAdvance={() => setTutorialStep((n) => n + 1)}
+              onDismiss={handleFinishTutorial}
+            />
+          )}
+
+          {missionResult && (
+            <MissionResultModal
+              result={missionResult}
+              xp={progress.xp}
+              credits={progress.credits}
+              onFlyAgain={() => handleRespawn(defaultSpawnForMode(flightMode))}
+              onHangar={() => setShowOnboarding(true)}
+              onKeepFlying={() => setMissionResult(null)}
+            />
+          )}
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setHelpOpen(true);
+            }}
+            aria-label="Show controls"
+            className="game-btn pointer-events-auto absolute bottom-3.5 right-3.5 z-10 border border-cyan-400/30 bg-slate-950/85 px-2.5 py-1 font-mono-hud text-[11px] font-bold text-cyan-300 hover:bg-slate-800"
+          >
+            ? CONTROLS
+          </button>
 
           {/* Discreet Takeoff Prompt when parked on Runway */}
           {telemetry.onGround &&
@@ -332,10 +655,7 @@ export default function App() {
           <ControlDock
             aircraftId={aircraftId}
             onSelectAircraft={handleSelectAircraft}
-            customAircraft={customAircraft}
-            customModelError={customModelError}
-            onUploadCustomGlb={handleUploadCustomGlb}
-            onRotateCustomGlb={handleRotateCustomGlb}
+            unlocked={progress.unlocked}
             sceneId={sceneId}
             onSelectScene={setSceneId}
             weatherId={weatherId}
@@ -371,6 +691,23 @@ export default function App() {
         </>
       )}
 
+      {!showOnboarding && radio.length > 0 && (
+        <div className="game-panel pointer-events-none absolute bottom-48 left-1/2 z-20 -translate-x-1/2 border border-cyan-400/40 bg-slate-950/90 px-4 py-1.5 text-sm">
+          <span className={`mr-2 font-display text-[10px] font-bold tracking-widest ${radio[0].from === 'ATC' ? 'text-cyan-300' : 'text-amber-300'}`}>
+            {radio[0].from === 'ATC' ? 'TOWER' : 'PILOT'}
+          </span>
+          <span className="text-slate-100">{radio[0].text}</span>
+        </div>
+      )}
+
+      {!showOnboarding && challengeToast && (
+        <div className="game-panel pointer-events-none absolute top-20 left-1/2 z-30 -translate-x-1/2 border border-amber-400/70 bg-slate-950/95 px-5 py-2 font-display text-xs font-bold tracking-wider text-amber-200 uppercase shadow-[0_0_30px_rgba(245,158,11,0.3)]">
+          {challengeToast}
+        </div>
+      )}
+
+      {helpOpen && <HelpOverlay onClose={() => setHelpOpen(false)} />}
+
       {showOnboarding && (
         <OnboardingSetupModal
           flightMode={flightMode}
@@ -383,13 +720,15 @@ export default function App() {
           onSelectWeather={setWeatherId}
           aircraftId={aircraftId}
           onSelectAircraft={setAircraftId}
-          customAircraft={customAircraft}
-          customModelError={customModelError}
-          onUploadCustomGlb={handleUploadCustomGlb}
-          onRotateCustomGlb={handleRotateCustomGlb}
           onLaunchFlight={handleLaunchFromBriefing}
           canResume={hasLaunchedOnce}
           onResume={() => setShowOnboarding(false)}
+          onQuickFly={handleQuickFly}
+          progress={progress}
+          hudMinimal={hudMinimal}
+          onToggleHudMinimal={() => setHudMinimal((m) => !m)}
+          challenge={challenge}
+          challengeDone={challengeDone}
         />
       )}
     </main>

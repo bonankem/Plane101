@@ -259,7 +259,9 @@ export function createAiTrafficSystem(scene: THREE.Scene): AiTrafficSystem {
 
         u.mesh.position.copy(u.position);
       } else {
-        // Ambient Traffic Patrol Orbit
+        // Ambient Traffic Patrol Orbit (cleared from the sky during a dogfight)
+        u.mesh.visible = flightMode !== 'dogfight';
+        if (flightMode === 'dogfight') continue;
         const cx = u.orbitCenter!.x;
         const cz = u.orbitCenter!.y;
         const rx = u.orbitRadiusX!;

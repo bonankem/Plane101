@@ -1,8 +1,8 @@
-export type AircraftId = 'skyhawk' | 'baron' | 'falcon' | 'airliner' | 'custom';
+export type AircraftId = 'skyhawk' | 'baron' | 'falcon' | 'airliner' | 'cyberjet' | 'custom';
 
 export type WeatherId = 'clear' | 'crosswind' | 'fog' | 'storm' | 'blizzard' | 'dusk';
 
-export type SceneId = 'city' | 'alpine' | 'canyon';
+export type SceneId = 'city' | 'alpine' | 'canyon' | 'island' | 'arctic';
 
 export type TimeOfDay = 'day' | 'dusk' | 'night';
 
@@ -10,7 +10,7 @@ export type CameraViewMode = 'cockpit' | 'chase' | 'orbit' | 'wingman';
 
 export type SpawnLocation = 'runway' | 'approach' | 'cruise' | 'apron_gate' | 'race_grid';
 
-export type FlightMode = 'passenger' | 'cruise' | 'race';
+export type FlightMode = 'passenger' | 'cruise' | 'race' | 'dogfight';
 
 export type PassengerPhase = 'taxi_to_gate' | 'boarding' | 'enroute' | 'completed';
 
@@ -31,6 +31,8 @@ export interface AiPlaneSnapshot {
   isRacer: boolean;
   gatesCleared: number;
   finished: boolean;
+  /** Enemy fighter (Dogfight mode) */
+  hostile?: boolean;
 }
 
 export interface SceneSpec {
@@ -44,9 +46,15 @@ export interface SceneSpec {
 
 export interface AircraftSpec {
   id: AircraftId;
+  /** Reuse another aircraft's procedural model, audio and handling class. */
+  base?: AircraftId;
   name: string;
   code: string;
   category: string;
+  /** Pilot grade (1-5) required to fly this aircraft */
+  grade: number;
+  /** Crew + passenger seats */
+  seats: number;
   description: string;
   engineType: 'prop' | 'twin-prop' | 'jet' | 'twin-jet';
   massKg: number;
@@ -145,6 +153,47 @@ export interface FlightTelemetry {
   playerZ: number;
   aiPlanes: AiPlaneSnapshot[];
   lastLandingGrade: LandingEvaluation | null;
+  combat?: CombatTelemetry;
+  fuelPct: number;
+  fuelKg: number;
+  engineFailed: boolean;
+  autopilotOn: boolean;
+}
+
+export interface CombatTarget {
+  /** Normalised screen position (0..1) */
+  x: number;
+  y: number;
+  distM: number;
+  hp: number;
+  locked: boolean;
+  /** Target is behind the camera or outside the view */
+  offscreen: boolean;
+  callsign: string;
+}
+
+export interface CombatTelemetry {
+  wave: number;
+  totalWaves: number;
+  enemiesLeft: number;
+  kills: number;
+  missiles: number;
+  rounds: number;
+  lock: 'none' | 'locking' | 'locked';
+  lockProgress: number;
+  targets: CombatTarget[];
+  won: boolean;
+  timeSec: number;
+  /** Seconds until the next wave spawns (0 when none pending) */
+  nextWaveIn: number;
+  /** Countermeasures left */
+  flares: number;
+  /** Enemy radar lock / incoming missile state */
+  warning: 'none' | 'radar' | 'missile';
+  threatDistM: number;
+  threatEtaSec: number;
+  /** Bearing of the nearest incoming missile relative to the nose (-180..180, + = right) */
+  threatBearingDeg: number;
 }
 
 export interface LandingEvaluation {

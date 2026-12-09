@@ -26,7 +26,6 @@ import { WEATHER_PRESETS } from '../data/weather';
 import {
   AircraftId,
   CameraViewMode,
-  CustomAircraftMeta,
   FlightMode,
   LandingEvaluation,
   SceneId,
@@ -40,10 +39,7 @@ type DockTab = 'systems' | 'scenes' | 'aircraft' | 'weather' | 'controls';
 interface ControlDockProps {
   aircraftId: AircraftId;
   onSelectAircraft: (id: AircraftId) => void;
-  customAircraft: CustomAircraftMeta | null;
-  customModelError: string | null;
-  onUploadCustomGlb: (file: File) => void;
-  onRotateCustomGlb: () => void;
+  unlocked: AircraftId[];
   sceneId: SceneId;
   onSelectScene: (id: SceneId) => void;
   weatherId: WeatherId;
@@ -94,15 +90,13 @@ const MODE_OPTIONS: Array<{ id: FlightMode; label: string }> = [
   { id: 'passenger', label: 'Charter' },
   { id: 'cruise', label: 'Cruise' },
   { id: 'race', label: 'Race' },
+  { id: 'dogfight', label: 'Dogfight' },
 ];
 
 export const ControlDock: React.FC<ControlDockProps> = ({
   aircraftId,
   onSelectAircraft,
-  customAircraft,
-  customModelError,
-  onUploadCustomGlb,
-  onRotateCustomGlb,
+  unlocked,
   sceneId,
   onSelectScene,
   weatherId,
@@ -137,7 +131,6 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [activeTab, setActiveTab] = useState<DockTab>('systems');
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const flapsDeg = flapsIndex === 2 ? 30 : flapsIndex === 1 ? 15 : 0;
 
@@ -165,7 +158,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 [
                   { id: 'systems', label: 'Systems', Icon: Sliders },
                   { id: 'scenes', label: 'Theater', Icon: Map },
-                  { id: 'aircraft', label: 'Fleet / .GLB', Icon: Plane },
+                  { id: 'aircraft', label: 'Fleet', Icon: Plane },
                   { id: 'weather', label: 'Weather', Icon: CloudRain },
                   { id: 'controls', label: 'Keys & Log', Icon: Compass },
                 ] as Array<{ id: DockTab; label: string; Icon: React.ComponentType<{ className?: string }> }>
@@ -464,15 +457,17 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                   {AIRCRAFT_LIST.filter((p) => p.id !== 'custom').map((plane) => {
                     const selected = plane.id === aircraftId;
+                    const locked = !unlocked.includes(plane.id) && !(flightMode === 'dogfight' && plane.id === 'falcon');
                     return (
                       <button
                         key={plane.id}
                         type="button"
+                        title={locked ? `Unlocks at pilot grade ${plane.grade}` : undefined}
                         onClick={(e) => {
                           e.currentTarget.blur();
-                          onSelectAircraft(plane.id);
+                          if (!locked) onSelectAircraft(plane.id);
                         }}
-                        className={`game-panel flex flex-col items-start border p-2.5 text-left transition-colors ${
+                        className={`game-panel flex flex-col items-start border p-2.5 text-left transition-colors ${locked ? 'opacity-45' : ''} ${
                           selected
                             ? 'border-amber-400 bg-amber-500/15'
                             : 'border-white/10 bg-slate-900/80 hover:border-cyan-400/35'
@@ -487,89 +482,13 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                           </span>
                         </div>
                         <div className="mt-0.5 font-mono-hud text-[10px] text-slate-400">
-                          {plane.category} · Stall {Math.round(plane.stallSpeedMs * 1.944)} KT
+                          {locked ? `Locked · Grade ${plane.grade}` : `${plane.category} · Stall ${Math.round(plane.stallSpeedMs * 1.944)} KT`}
                         </div>
                       </button>
                     );
                   })}
                 </div>
 
-                {/* Custom GLB / GLTF Slot */}
-                <div
-                  className={`game-panel flex flex-wrap items-center justify-between gap-3 border px-3.5 py-2 ${
-                    aircraftId === 'custom'
-                      ? 'border-cyan-400 bg-cyan-500/15'
-                      : 'border-white/15 bg-slate-900/90'
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-display text-xs font-bold text-white uppercase">
-                      Custom 3D Plane (.GLB / .GLTF)
-                    </div>
-                    <div className="truncate font-mono-hud text-[11px] text-slate-400">
-                      {customAircraft
-                        ? `Active file: ${customAircraft.fileName} (Heading offset ${customAircraft.yawOffsetDeg}°)`
-                        : 'Import any .glb or .gltf 3D aircraft directly from disk'}
-                    </div>
-                    {customModelError && (
-                      <div className="text-[11px] font-semibold text-red-400">{customModelError}</div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".glb,.gltf"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) onUploadCustomGlb(file);
-                        e.target.value = '';
-                      }}
-                    />
-                    {customAircraft && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.currentTarget.blur();
-                            onSelectAircraft('custom');
-                          }}
-                          className={`game-btn border px-2.5 py-1 font-display text-[10px] font-bold uppercase ${
-                            aircraftId === 'custom'
-                              ? 'border-cyan-400 bg-cyan-400 text-slate-950'
-                              : 'border-cyan-400/40 bg-slate-800 text-cyan-300'
-                          }`}
-                        >
-                          {aircraftId === 'custom' ? 'Flying Custom' : 'Fly Custom'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.currentTarget.blur();
-                            onRotateCustomGlb();
-                          }}
-                          className="game-btn flex items-center gap-1 border border-white/15 bg-slate-800 px-2.5 py-1 font-display text-[10px] font-bold text-slate-200 uppercase hover:bg-slate-700"
-                        >
-                          <RotateCw className="h-3 w-3" />
-                          <span>Rotate 90°</span>
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        fileInputRef.current?.click();
-                      }}
-                      className="game-btn flex items-center gap-1.5 border border-amber-400/50 bg-amber-500/20 px-3 py-1 font-display text-[10px] font-bold text-amber-300 uppercase hover:bg-amber-500/35"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>{customAircraft ? 'Replace .GLB' : 'Import .GLB'}</span>
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
 

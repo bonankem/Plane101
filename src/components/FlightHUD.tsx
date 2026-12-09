@@ -7,6 +7,8 @@ import {
   SlidersHorizontal,
   ShieldAlert,
   ShieldCheck,
+  Crosshair,
+  Rocket,
 } from 'lucide-react';
 import {
   AircraftSpec,
@@ -29,6 +31,7 @@ interface FlightHUDProps {
   cameraView: CameraViewMode;
   flightMode: FlightMode;
   showHudReticle: boolean;
+  hudMinimal: boolean;
   showTouchYoke: boolean;
   onVirtualControl: (pitch: number, roll: number, yaw: number) => void;
   onRespawn: (loc: SpawnLocation) => void;
@@ -75,12 +78,24 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
   cameraView,
   flightMode,
   showHudReticle,
+  hudMinimal,
   showTouchYoke,
   onVirtualControl,
   onRespawn,
   onOpenBriefing,
   recentLandingBanner,
 }) => {
+  // Let the explosion play out before the recovery menu covers the screen
+  const [crashPanelReady, setCrashPanelReady] = React.useState(false);
+  React.useEffect(() => {
+    if (!telemetry.crashed) {
+      setCrashPanelReady(false);
+      return;
+    }
+    const id = window.setTimeout(() => setCrashPanelReady(true), 4200);
+    return () => window.clearTimeout(id);
+  }, [telemetry.crashed]);
+
   const headingRounded = ((Math.round(telemetry.headingDeg) % 360) + 360) % 360;
   const headingStr = String(headingRounded === 0 ? 360 : headingRounded).padStart(3, '0');
   const speedVal = Math.round(telemetry.airspeedKts);
@@ -137,8 +152,24 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
     altTicks.push({ val: a, y: (altVal - a) * 0.28 });
   }
 
+  const gAbs = Math.abs(telemetry.gForce);
+  const gLoad = Math.max(0, Math.min(1, (gAbs - 2.5) / 4));
+  const stallLoad = telemetry.isStalling && !telemetry.onGround ? 0.55 : 0;
+  const hullLoad = !telemetry.crashed && hullPct < 25 ? 0.4 : 0;
+  const vignetteOpacity = Math.max(gLoad * 0.9, stallLoad, hullLoad);
+  const vignetteColor = stallLoad || hullLoad ? 'rgba(220,38,38,0.65)' : 'rgba(2,6,23,0.92)';
+
   return (
     <div className="pointer-events-none absolute inset-0 z-10 select-none overflow-hidden">
+      {/* Physiological / warning vignette: G-load, stall and low-hull feedback */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 transition-opacity duration-200"
+        style={{
+          opacity: vignetteOpacity,
+          background: `radial-gradient(ellipse at center, transparent 45%, ${vignetteColor} 100%)`,
+        }}
+      />
       {/* Top-Left Game Callout & Hangar Button */}
       <div className="game-panel absolute top-3.5 left-3.5 flex flex-wrap items-center gap-2.5 border border-cyan-400/25 bg-slate-950/88 px-3.5 py-2 text-xs text-slate-200 shadow-xl">
         <div className="flex items-center gap-2">
@@ -169,7 +200,7 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
       </div>
 
       {/* Top-Center Compass Heading Tape */}
-      {!telemetry.crashed && (
+      {!telemetry.crashed && !hudMinimal && (
         <div className="pointer-events-none absolute top-3.5 left-1/2 -translate-x-1/2 hidden xl:flex flex-col items-center">
           <div className="game-panel relative h-10 w-68 overflow-hidden border border-cyan-400/30 bg-slate-950/88 shadow-xl">
             <svg width="272" height="40" viewBox="-136 0 272 40" aria-hidden="true">
@@ -314,8 +345,119 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
         </div>
       )}
 
+      {/* Dogfight: status strip, target brackets, edge arrows, lock readout */}
+      {!telemetry.crashed && flightMode === 'dogfight' && telemetry.combat && (
+        <>
+          <div className="absolute top-17 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5">
+            <div className="game-panel flex items-center gap-4 border border-red-400/60 bg-slate-950/90 px-4 py-1.5 font-mono-hud text-xs text-slate-200 shadow-lg whitespace-nowrap">
+              <span className="flex items-center gap-1.5 font-display font-bold tracking-wider text-red-300">
+                <Crosshair className="h-3.5 w-3.5" /> WAVE {telemetry.combat.wave}/{telemetry.combat.totalWaves}
+              </span>
+              <span>
+                HOSTILES <b className="text-red-300">{telemetry.combat.enemiesLeft}</b>
+              </span>
+              <span>
+                KILLS <b className="text-amber-300">{telemetry.combat.kills}</b>
+              </span>
+              <span>
+                GUN <b className={telemetry.combat.rounds < 80 ? 'text-red-300' : 'text-cyan-300'}>{telemetry.combat.rounds}</b>
+                <span className="text-slate-500"> [X]</span>
+              </span>
+              <span className="flex items-center gap-1">
+                <Rocket className="h-3.5 w-3.5 text-cyan-300" />
+                <b className={telemetry.combat.missiles === 0 ? 'text-red-300' : 'text-cyan-300'}>{telemetry.combat.missiles}</b>
+                <span className="text-slate-500"> [Z]</span>
+              </span>
+            </div>
+            {telemetry.combat.nextWaveIn > 0 && (
+              <div className="game-panel border border-amber-400/70 bg-amber-950/90 px-4 py-1 font-display text-xs font-bold tracking-widest text-amber-200 uppercase animate-pulse">
+                Wave {telemetry.combat.wave + 1} inbound · {Math.ceil(telemetry.combat.nextWaveIn)}s
+              </div>
+            )}
+          </div>
+
+          {telemetry.combat.targets.map((t) => {
+            if (!t.offscreen) {
+              return (
+                <div
+                  key={t.callsign}
+                  className="absolute -translate-x-1/2 -translate-y-1/2"
+                  style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%` }}
+                >
+                  <div
+                    className={`h-12 w-12 border-2 ${t.locked ? 'border-red-500 rotate-45 shadow-[0_0_14px_rgba(239,68,68,0.9)]' : 'border-red-400/80'}`}
+                  />
+                  <div className="absolute left-1/2 top-full mt-1 -translate-x-1/2 whitespace-nowrap font-mono-hud text-[10px] font-bold text-red-300">
+                    {t.callsign} · {t.distM}m
+                    <div className="mx-auto mt-0.5 h-1 w-14 bg-slate-800">
+                      <div className="h-full bg-red-500" style={{ width: `${t.hp}%` }} />
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+            // Off-screen: arrow on the screen edge pointing toward the bandit
+            let dx = t.x - 0.5;
+            let dy = t.y - 0.5;
+            if (dx === 0 && dy === 0) dy = 0.5;
+            const k = 0.43 / Math.max(Math.abs(dx) / 0.5, Math.abs(dy) / 0.5 || 1e-6);
+            const ex = 0.5 + dx * Math.max(k * 2, 0.0001) * 0.5 * (1 / Math.max(Math.abs(dx), Math.abs(dy))) * 0.5;
+            const ey = 0.5 + dy * Math.max(k * 2, 0.0001) * 0.5 * (1 / Math.max(Math.abs(dx), Math.abs(dy))) * 0.5;
+            const angle = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+            return (
+              <div
+                key={t.callsign}
+                className="absolute -translate-x-1/2 -translate-y-1/2"
+                style={{ left: `${Math.min(94, Math.max(6, ex * 100))}%`, top: `${Math.min(88, Math.max(12, ey * 100))}%` }}
+              >
+                <svg width="26" height="26" viewBox="-13 -13 26 26" style={{ transform: `rotate(${angle}deg)` }}>
+                  <polygon points="0,-10 8,8 0,4 -8,8" fill="#f87171" stroke="#450a0a" strokeWidth="1" />
+                </svg>
+                <div className="text-center font-mono-hud text-[9px] font-bold text-red-300">{t.distM}m</div>
+              </div>
+            );
+          })}
+
+          <div className="pointer-events-auto absolute bottom-60 right-4 flex flex-col gap-2 md:bottom-72">
+            {([['KeyX', 'Fire', 'bg-red-600'], ['KeyZ', 'Missile', 'bg-amber-500'], ['KeyL', `Flare ${telemetry.combat.flares}`, 'bg-cyan-400']] as const).map(([code, label, bg]) => (
+              <button
+                key={code}
+                type="button"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  window.dispatchEvent(new KeyboardEvent('keydown', { code }));
+                }}
+                onPointerUp={() => window.dispatchEvent(new KeyboardEvent('keyup', { code }))}
+                onPointerCancel={() => window.dispatchEvent(new KeyboardEvent('keyup', { code }))}
+                className={`game-btn h-14 w-14 select-none rounded-full ${bg} font-display text-[10px] font-extrabold tracking-wider text-slate-950 uppercase active:scale-95`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {telemetry.combat.lock !== 'none' && (
+            <div className="absolute left-1/2 top-[58%] -translate-x-1/2 text-center">
+              <div
+                className={`font-display text-sm font-extrabold tracking-[0.3em] ${
+                  telemetry.combat.lock === 'locked' ? 'text-red-400 animate-pulse' : 'text-amber-300'
+                }`}
+              >
+                {telemetry.combat.lock === 'locked' ? 'LOCKED · FIRE [Z]' : 'LOCKING…'}
+              </div>
+              <div className="mx-auto mt-1 h-1 w-32 bg-slate-800">
+                <div
+                  className={telemetry.combat.lock === 'locked' ? 'h-full bg-red-500' : 'h-full bg-amber-400'}
+                  style={{ width: `${Math.round(telemetry.combat.lockProgress * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
       {/* Center Fighter-Grade HUD: Vertical Speed Tape + Pitch Ladder + Altitude Tape */}
-      {showHudReticle && !telemetry.crashed && (
+      {showHudReticle && !hudMinimal && !telemetry.crashed && (
         <div className="absolute inset-0 flex items-center justify-center">
           <svg
             width="520"
@@ -476,7 +618,7 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
       )}
 
       {/* Left Secondary Systems + Hull Integrity Panel */}
-      <div className="game-panel absolute left-3.5 top-20 flex w-48 flex-col gap-1.5 border border-cyan-400/25 bg-slate-950/85 px-3.5 py-2.5 text-xs shadow-xl">
+      <div className={`${hudMinimal ? 'hidden' : 'flex'} game-panel absolute left-3.5 top-20 w-48 flex-col gap-1.5 border border-cyan-400/25 bg-slate-950/85 px-3.5 py-2.5 text-xs shadow-xl`}>
         {/* Hull Integrity Bar */}
         <div className="border-b border-white/10 pb-2">
           <div className="flex items-center justify-between">
@@ -532,6 +674,22 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
             {telemetry.gearDown ? 'DN' : 'UP'} · {telemetry.flapsDeg}°
           </span>
         </div>
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400 font-semibold uppercase text-[11px]">FUEL</span>
+          <span
+            className={`font-mono-hud font-semibold ${
+              telemetry.fuelPct <= 0 ? 'text-red-400' : telemetry.fuelPct < 15 ? 'text-amber-400' : 'text-slate-100'
+            }`}
+          >
+            {Math.round(telemetry.fuelPct)}%
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400 font-semibold uppercase text-[11px]">AUTOPILOT</span>
+          <span className={`font-mono-hud font-semibold ${telemetry.autopilotOn ? 'text-emerald-300' : 'text-slate-500'}`}>
+            {telemetry.autopilotOn ? 'HDG+ALT' : 'OFF [T]'}
+          </span>
+        </div>
         <div className="mt-0.5 border-t border-white/10 pt-1.5 flex items-center justify-between">
           <span className="font-display text-[10px] font-bold tracking-wider text-cyan-400 uppercase">
             Traffic
@@ -550,6 +708,36 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
             <span>
               Impact Damage · {telemetry.lastDamageReason} · Hull {hullPct}%
             </span>
+          </div>
+        )}
+        {!telemetry.crashed && !telemetry.onGround && flightMode !== 'dogfight' && telemetry.aglFt < 400 && telemetry.aglFt > 4 && (() => {
+          const vs = telemetry.verticalSpeedFpm;
+          let msg = '';
+          if (!telemetry.gearDown && telemetry.aglFt < 300 && telemetry.airspeedKts < 180) msg = 'Gear! Press G';
+          else if (telemetry.aglFt < 70 && vs < -300) msg = 'Flare · pull back (S)';
+          else if (vs < -1100) msg = 'Sink rate';
+          return msg ? (
+            <div className="game-panel border border-amber-400 bg-amber-950/95 px-4 py-1.5 font-display text-xs font-bold tracking-widest text-amber-200 uppercase animate-pulse">
+              {msg}
+            </div>
+          ) : null;
+        })()}
+        {telemetry.engineFailed && !telemetry.crashed && telemetry.fuelPct > 0 && (
+          <div className="game-panel flex items-center gap-2 border border-red-500 bg-red-950/95 px-4 py-1.5 font-display text-xs font-bold tracking-wider text-red-200 uppercase animate-pulse">
+            <AlertTriangle className="h-4 w-4 text-red-400" />
+            <span>Engine Failure — Land on the Nearest Runway</span>
+          </div>
+        )}
+        {!telemetry.crashed && !telemetry.onGround && telemetry.fuelPct <= 0 && (
+          <div className="game-panel flex items-center gap-2 border border-red-500 bg-red-950/95 px-4 py-1.5 font-display text-xs font-bold tracking-wider text-red-200 uppercase animate-pulse">
+            <AlertTriangle className="h-4 w-4 text-red-400" />
+            <span>Out of Fuel — Engine Flameout</span>
+          </div>
+        )}
+        {!telemetry.crashed && telemetry.fuelPct > 0 && telemetry.fuelPct < 15 && !telemetry.onGround && (
+          <div className="game-panel flex items-center gap-2 border border-amber-500/80 bg-amber-950/90 px-4 py-1.5 font-display text-xs font-bold tracking-wider text-amber-200 uppercase">
+            <AlertTriangle className="h-4 w-4 text-amber-400" />
+            <span>Low Fuel — {Math.round(telemetry.fuelPct)}%</span>
           </div>
         )}
         {telemetry.isStalling && !telemetry.crashed && (
@@ -591,90 +779,6 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
         </div>
       )}
 
-      {/* Passenger Charter Completion Modal */}
-      {flightMode === 'passenger' && telemetry.passengerPhase === 'completed' && !telemetry.crashed && (
-        <div className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-slate-950/80 p-4">
-          <div className="game-panel w-full max-w-md border border-emerald-400/50 bg-slate-900 p-6 shadow-2xl">
-            <div className="flex items-center gap-2.5 text-emerald-400">
-              <Users className="h-5 w-5" />
-              <h2 className="font-display text-xl font-bold tracking-wide text-white uppercase">
-                Charter Complete
-              </h2>
-            </div>
-            <p className="mt-2 text-sm text-slate-300">
-              All 8 passengers arrived safely at {scene.destAirportName}. Hull integrity: {hullPct}%.
-            </p>
-            <div className="mt-5 flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onRespawn('apron_gate');
-                }}
-                className="game-btn flex items-center gap-2 bg-emerald-500 px-4 py-2 font-display text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-emerald-400 transition-colors"
-              >
-                <RotateCcw className="h-4 w-4" />
-                <span>New Charter</span>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenBriefing();
-                }}
-                className="game-btn border border-cyan-400/30 bg-slate-800 px-4 py-2 font-display text-xs font-bold tracking-wider text-white uppercase hover:bg-slate-700 transition-colors"
-              >
-                Hangar Menu
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Air Race Finish Modal */}
-      {flightMode === 'race' && telemetry.raceFinished && !telemetry.crashed && (
-        <div className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-slate-950/80 p-4">
-          <div className="game-panel w-full max-w-md border border-amber-400/50 bg-slate-900 p-6 shadow-2xl">
-            <div className="flex items-center gap-2.5 text-amber-400">
-              <Trophy className="h-5 w-5" />
-              <h2 className="font-display text-xl font-bold tracking-wide text-white uppercase">
-                Finish — {ordinalRank(telemetry.raceFinishRank ?? telemetry.raceRank)}
-              </h2>
-            </div>
-            <p className="mt-2 text-sm text-slate-300">
-              Cleared all 8 aerial gates in{' '}
-              <span className="font-mono-hud font-bold text-cyan-300">
-                {formatRaceTime(telemetry.raceTimeSec)}
-              </span>
-              .
-            </p>
-            <div className="mt-5 flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onRespawn('race_grid');
-                }}
-                className="game-btn flex items-center gap-2 bg-amber-500 px-4 py-2 font-display text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-amber-400 transition-colors"
-              >
-                <RotateCcw className="h-4 w-4" />
-                <span>Race Again</span>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenBriefing();
-                }}
-                className="game-btn border border-cyan-400/30 bg-slate-800 px-4 py-2 font-display text-xs font-bold tracking-wider text-white uppercase hover:bg-slate-700 transition-colors"
-              >
-                Hangar Menu
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Optional On-Screen Virtual Yoke Pad */}
       {showTouchYoke && !telemetry.crashed && (
         <VirtualYokePad onVirtualControl={onVirtualControl} />
@@ -692,10 +796,25 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
         </div>
       )}
 
+      {/* Cinematic crash beat: white-out flash, letterbox bars, title */}
+      {telemetry.crashed && !crashPanelReady && (
+        <>
+          <div aria-hidden="true" className="crash-flash absolute inset-0 bg-white" />
+          <div aria-hidden="true" className="crash-bar absolute inset-x-0 top-0 h-[9vh] bg-black" />
+          <div aria-hidden="true" className="crash-bar absolute inset-x-0 bottom-0 h-[9vh] bg-black" />
+          <div className="crash-title absolute inset-x-0 bottom-[12vh] text-center">
+            <div className="font-display text-3xl sm:text-4xl font-extrabold tracking-[0.35em] text-red-500 drop-shadow-[0_0_18px_rgba(239,68,68,0.8)] uppercase">
+              Aircraft Lost
+            </div>
+            <div className="mt-1 font-mono-hud text-xs text-slate-200/90">{telemetry.crashReason}</div>
+          </div>
+        </>
+      )}
+
       {/* Crash / Incident Recovery Modal */}
-      {telemetry.crashed && (
-        <div className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-slate-950/82 p-4">
-          <div className="game-panel w-full max-w-md border border-red-500/60 bg-slate-900 p-6 shadow-2xl">
+      {telemetry.crashed && crashPanelReady && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-4">
+          <div className="game-panel pointer-events-auto w-full max-w-md border border-red-500/60 bg-slate-900/90 p-5 shadow-2xl backdrop-blur-sm">
             <div className="flex items-center gap-2.5 text-red-400">
               <AlertTriangle className="h-6 w-6" />
               <h2 className="font-display text-xl font-bold tracking-wider text-white uppercase">
@@ -712,7 +831,9 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
                       ? 'apron_gate'
                       : flightMode === 'race'
                         ? 'race_grid'
-                        : 'runway',
+                        : flightMode === 'dogfight'
+                          ? 'cruise'
+                          : 'runway',
                   );
                 }}
                 className="game-btn flex items-center gap-2 bg-amber-500 px-4 py-2 font-display text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-amber-400 transition-colors whitespace-nowrap"

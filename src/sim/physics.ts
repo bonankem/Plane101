@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { dailyChallenge } from './challenges';
 import {
   AiPlaneSnapshot,
   AircraftSpec,
@@ -16,6 +17,7 @@ import {
   BOARDING_GATE_RADIUS,
   DEST_AIRPORT_POS,
   getTerrainHeight,
+  getWaterLevel,
   isOnDestRunwaySurface,
   isOnRunwaySurface,
   ObstacleCollider,
@@ -65,16 +67,45 @@ export interface FlightPhysicsState {
   raceTimeSec: number;
   raceFinished: boolean;
   raceFinishRank: number | null;
+  fuelKg: number;
+  fuelCapKg: number;
+  engineFailed: boolean;
+  /** Airborne seconds at which an engine failure strikes (<=0: none this flight). */
+  failureAtSec: number;
+}
+
+/** Full-power endurance is 30 minutes; typical cruise power stretches that to ~50. */
+function fuelCapacityKg(spec: AircraftSpec): number {
+  switch (spec.base ?? spec.id) {
+    case 'skyhawk': return 150;
+    case 'baron': return 320;
+    case 'falcon': return 2800;
+    case 'airliner': return 11000;
+    default: return 400;
+  }
 }
 
 export function getGearClearance(spec: AircraftSpec, gearDown: boolean): number {
   if (!gearDown) {
-    return spec.id === 'airliner' ? 1.4 : 0.65;
+    return (spec.base ?? spec.id) === 'airliner' ? 1.4 : 0.65;
   }
-  if (spec.id === 'airliner') return 2.45;
-  if (spec.id === 'baron') return 1.38;
-  if (spec.id === 'falcon') return 1.52;
+  if ((spec.base ?? spec.id) === 'airliner') return 2.45;
+  if ((spec.base ?? spec.id) === 'baron') return 1.38;
+  if ((spec.base ?? spec.id) === 'falcon') return 1.52;
   return 1.25;
+}
+
+/**
+ * Random engine failures are off by default (a dead engine feels like "the plane stopped
+ * responding"). They only happen on the daily engine-out challenge or when the player opts in.
+ */
+function failuresEnabled(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem('aerohorizon_failures') === '1' || dailyChallenge().kind === 'engine_out_landing';
+  } catch {
+    return false;
+  }
 }
 
 export function createInitialFlightState(
@@ -105,6 +136,10 @@ export function createInitialFlightState(
     raceTimeSec: 0,
     raceFinished: false,
     raceFinishRank: null,
+    fuelKg: fuelCapacityKg(spec),
+    fuelCapKg: fuelCapacityKg(spec),
+    engineFailed: false,
+    failureAtSec: failuresEnabled() && Math.random() < 0.5 ? 120 + Math.random() * 240 : 0,
   };
 
   if (spawn === 'apron_gate') {
@@ -151,7 +186,7 @@ export function stepFlightPhysics(
   colliders: ObstacleCollider[],
   aiPlanes: AiPlaneSnapshot[],
   onTouchdown?: (evalResult: LandingEvaluation) => void,
-  onImpact?: (fatal: boolean, reason: string) => void,
+  onImpact?: (fatal: boolean, reason: string, colliderIndex?: number) => void,
   onWaypoint?: () => void,
 ): FlightTelemetry {
   const dt = Math.min(dtRaw, 0.04);
@@ -230,10 +265,25 @@ export function stepFlightPhysics(
   const dragForceMag = dynamicPressure * spec.wingArea * dragCoeff;
 
   const abFactor =
-    spec.id === 'falcon' && input.throttle > 0.92
+    (spec.base ?? spec.id) === 'falcon' && input.throttle > 0.92
       ? 1 + ((input.throttle - 0.92) / 0.08) * (spec.afterburnerMultiplier - 1)
       : 1.0;
-  const thrustMag = spec.maxThrust * input.throttle * abFactor;
+  // Fuel burn, flameout and random engine failure
+  if (
+    !state.engineFailed &&
+    state.failureAtSec > 0 &&
+    flightMode !== 'race' &&
+    flightMode !== 'dogfight' &&
+    !state.onGround &&
+    state.airborneTime > state.failureAtSec &&
+    altitudeM > 120
+  ) {
+    state.engineFailed = true;
+  }
+  const isTwin = spec.engineType === 'twin-prop' || spec.engineType === 'twin-jet';
+  const engineScale = state.fuelKg <= 0 ? 0 : state.engineFailed ? (isTwin ? 0.5 : 0) : 1;
+  state.fuelKg = Math.max(0, state.fuelKg - (state.fuelCapKg / 1800) * (0.08 + 0.92 * input.throttle) * dt);
+  const thrustMag = spec.maxThrust * input.throttle * abFactor * engineScale;
 
   _force.set(0, -spec.massKg * GRAVITY, 0);
   _force.addScaledVector(_forward, thrustMag);
@@ -261,7 +311,7 @@ export function stepFlightPhysics(
     const onRunway =
       isOnRunwaySurface(state.position.x, state.position.z) ||
       isOnDestRunwaySurface(state.position.x, state.position.z);
-    const rollingMu = onRunway ? 0.016 : 0.045;
+    const rollingMu = !input.gearDown ? 0.3 : onRunway ? 0.016 : 0.045;
     const brakeMu = input.brakes ? (onRunway ? 0.45 : 0.5) : 0;
     const frictionForce = spec.massKg * GRAVITY * (rollingMu + brakeMu);
 
@@ -344,7 +394,7 @@ export function stepFlightPhysics(
   // =========================================================================
   // 3D Structural Collision Detection (Skyscrapers, Bridges, Hangars, Towers, Spires)
   // =========================================================================
-  const planeRadius = spec.id === 'airliner' ? 6.5 : 3.6;
+  const planeRadius = (spec.base ?? spec.id) === 'airliner' ? 6.5 : 3.6;
   const px = state.position.x;
   const py = state.position.y;
   const pz = state.position.z;
@@ -381,7 +431,7 @@ export function stepFlightPhysics(
         state.crashReason = `Aircraft destroyed in collision with ${c.label}.`;
         state.lastDamageReason = c.label;
         state.damageTimestamp = Date.now();
-        onImpact?.(true, state.crashReason);
+        onImpact?.(true, state.crashReason, i);
         break;
       } else if (state.damageCooldown <= 0) {
         const dmg = isLowSpeedTaxiBump ? 12 : Math.round(28 + Math.min(45, impactSpeed * 0.7));
@@ -419,7 +469,7 @@ export function stepFlightPhysics(
         if (state.hullHealth <= 0) {
           state.crashed = true;
           state.crashReason = `Structural failure after colliding with ${c.label}.`;
-          onImpact?.(true, state.crashReason);
+          onImpact?.(true, state.crashReason, i);
         } else {
           onImpact?.(false, state.lastDamageReason);
         }
@@ -432,6 +482,18 @@ export function stepFlightPhysics(
   const newTerrainY = getTerrainHeight(state.position.x, state.position.z, sceneId);
   const newContactY = newTerrainY + clearance;
   const totalLiftGreaterWeight = liftForceMag > spec.massKg * GRAVITY * 1.02;
+
+  // Ground-effect cushion: close to the surface with gear out, the air under the wings
+  // softens the sink rate. Rewards a flare but forgives a late one.
+  if (!state.onGround && !state.crashed && input.gearDown && state.velocity.y < 0) {
+    const h = state.position.y - newContactY;
+    if (h < 12) {
+      const target = -(1.2 + 0.3 * Math.max(0, h));
+      if (state.velocity.y < target) {
+        state.velocity.y += (target - state.velocity.y) * (1 - Math.exp(-2.5 * dt));
+      }
+    }
+  }
 
   if (state.onGround) {
     if (totalLiftGreaterWeight && _euler.x > 0.025 && state.velocity.y >= -0.2) {
@@ -451,17 +513,18 @@ export function stepFlightPhysics(
       const onRwy = isOnRunwaySurface(state.position.x, state.position.z);
       const onDestRwy = isOnDestRunwaySurface(state.position.x, state.position.z);
 
-      if (newTerrainY < 0.2 && state.position.y < 1.5) {
+      const waterY = getWaterLevel(sceneId);
+      if (newTerrainY < waterY + 0.2 && state.position.y < waterY + 1.5) {
         state.hullHealth = 0;
         state.crashed = true;
         state.crashReason = 'Water impact in bay or river.';
         onImpact?.(true, state.crashReason);
-      } else if (!input.gearDown && gSpd > 20) {
+      } else if (!input.gearDown && gSpd > 20 && (descentFpm > 900 || bankDeg > 20)) {
         state.hullHealth = 0;
         state.crashed = true;
         state.crashReason = 'Gear-up belly impact on terrain.';
         onImpact?.(true, state.crashReason);
-      } else if (descentFpm > 1250 || bankDeg > 32) {
+      } else if (descentFpm > 1800 || bankDeg > 40) {
         state.hullHealth = 0;
         state.crashed = true;
         state.crashReason =
@@ -474,6 +537,14 @@ export function stepFlightPhysics(
         state.velocity.y = 0;
         state.onGround = true;
 
+        if (!input.gearDown && gSpd > 20) {
+          // Survivable belly landing: heavy damage and a long scrape
+          state.hullHealth = Math.max(8, state.hullHealth - 55);
+          state.lastDamageReason = 'Gear-up belly landing (-55% Hull)';
+          state.damageTimestamp = Date.now();
+          onImpact?.(false, state.lastDamageReason);
+        }
+
         if (state.wasAirborne && state.airborneTime > 2.5) {
           let grade: LandingEvaluation['grade'] = 'Smooth';
           if (descentFpm < 120) grade = 'Butter';
@@ -481,8 +552,9 @@ export function stepFlightPhysics(
           else if (descentFpm < 460) grade = 'Firm';
           else {
             grade = 'Hard';
-            state.hullHealth = Math.max(10, state.hullHealth - 22);
-            state.lastDamageReason = `Hard Touchdown (-22% Hull)`;
+            const dmg = descentFpm > 1000 ? 50 : 22;
+            state.hullHealth = Math.max(8, state.hullHealth - dmg);
+            state.lastDamageReason = `Hard Touchdown (-${dmg}% Hull)`;
             state.damageTimestamp = Date.now();
           }
 
@@ -685,5 +757,9 @@ function buildTelemetry(
     playerZ: state.position.z,
     aiPlanes,
     lastLandingGrade: state.lastLandingGrade,
+    fuelPct: Math.round((state.fuelKg / state.fuelCapKg) * 1000) / 10,
+    fuelKg: state.fuelKg,
+    engineFailed: state.engineFailed,
+    autopilotOn: false,
   };
 }

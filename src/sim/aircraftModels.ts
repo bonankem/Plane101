@@ -23,6 +23,8 @@ export interface BuiltAircraftRig {
   cockpitHiddenMeshes: THREE.Object3D[];
   customExteriorHolder?: THREE.Group;
   customFallbackGroup?: THREE.Group;
+  /** True once a registry GLB has replaced the procedural exterior. */
+  glbOverride?: boolean;
 }
 
 function makeWingShape(span: number, rootChord: number, tipChord: number, sweepBack: number): THREE.ExtrudeGeometry {
@@ -82,7 +84,7 @@ function buildCockpitInterior(
   const pfdMat = new THREE.MeshBasicMaterial({ map: pfdTexture });
   const navMat = new THREE.MeshBasicMaterial({ map: navTexture });
 
-  const w = isFighter ? 1.05 : spec.id === 'airliner' ? 2.05 : 1.32;
+  const w = isFighter ? 1.05 : (spec.base ?? spec.id) === 'airliner' ? 2.05 : 1.32;
 
   // Cockpit Floor & Bulkhead Tub
   const floor = new THREE.Mesh(new THREE.BoxGeometry(w + 0.2, 0.08, 1.85), dashMat);
@@ -267,7 +269,7 @@ function buildLandingGear(
   wheelRadius: number,
 ): THREE.Group {
   const gearGroup = new THREE.Group();
-  const strutMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.8, roughness: 0.28 });
+  const strutMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.5, roughness: 0.5, envMapIntensity: 0.5 });
   const tireMat = new THREE.MeshStandardMaterial({ color: 0x18181b, metalness: 0.05, roughness: 0.88 });
 
   for (const [wx, wy, wz] of wheelPositions) {
@@ -291,7 +293,7 @@ function buildLandingGear(
 
 function createPropellerAssembly(radius: number): THREE.Group {
   const propGroup = new THREE.Group();
-  const spinnerMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.85, roughness: 0.2 });
+  const spinnerMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.5, roughness: 0.4, envMapIntensity: 0.5 });
   const bladeMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.3, roughness: 0.5 });
 
   const spinner = new THREE.Mesh(new THREE.ConeGeometry(radius * 0.2, radius * 0.45, 14), spinnerMat);
@@ -318,6 +320,69 @@ function createPropellerAssembly(radius: number): THREE.Group {
   return propGroup;
 }
 
+/**
+ * Adds procedural airframe detail to a material, in object space (no textures needed):
+ * riveted panel seams, access-panel tone variation, a darker belly and soft grime, so
+ * smooth primitive shapes read as sheet-metal skin instead of moulded plastic.
+ */
+function addAirframeDetail(mat: THREE.MeshStandardMaterial, panel = 1.0, belly = 0.28): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vAfPos;\nvarying vec3 vAfN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvAfPos = position;\nvAfN = normal;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vAfPos;
+        varying vec3 vAfN;
+        float afHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        // returns x: seam darkness, y: per-panel tone, z: rivet highlight
+        vec3 afPanel(vec2 p){
+          vec2 cell = vec2(1.35, 0.85) / PANELK;
+          vec2 q = p / cell;
+          vec2 id = floor(q);
+          vec2 f = fract(q);
+          float seam = 1.0 - smoothstep(0.0, 0.035, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) * 0.55 + 0.0);
+          float tone = afHash(id) - 0.5;
+          vec2 rv = abs(fract(q * vec2(6.0, 4.0)) - 0.5);
+          float rivet = (1.0 - smoothstep(0.04, 0.09, length(rv))) * step(f.y, 0.1) * 0.0
+                      + (1.0 - smoothstep(0.05, 0.12, length(rv))) * seam * 0.0;
+          return vec3(seam, tone, rivet);
+        }`.replace(/PANELK/g, panel.toFixed(3)),
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        {
+          vec3 an = pow(abs(normalize(vAfN)), vec3(6.0));
+          an /= (an.x + an.y + an.z + 1e-4);
+          vec3 a = afPanel(vAfPos.zy) * an.x + afPanel(vAfPos.xz) * an.y + afPanel(vAfPos.xy) * an.z;
+          diffuseColor.rgb *= 1.0 - a.x * 0.34;
+          diffuseColor.rgb *= 1.0 + a.y * 0.10;
+          // belly shading + faint streaky grime toward the rear
+          float under = smoothstep(0.1, -0.55, vAfN.y);
+          diffuseColor.rgb *= 1.0 - under * BELLY;
+          diffuseColor.rgb *= 1.0 - 0.07 * smoothstep(0.0, 3.0, vAfPos.y * 0.0 + abs(vAfPos.z) * 0.15);
+        }`.replace(/BELLY/g, belly.toFixed(3)),
+      );
+  };
+  mat.customProgramCacheKey = () => `af-${panel}-${belly}`;
+}
+
+/** Smooth fuselage of revolution (axis Y: nose at -y, tail at +y) with a cabin swell. */
+function fuselageGeo(rTail: number, rNose: number, length: number, swell = 0.1): THREE.LatheGeometry {
+  const pts: THREE.Vector2[] = [];
+  const n = 36;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const base = THREE.MathUtils.lerp(rNose, rTail, t);
+    const bulge = 1 + swell * Math.pow(Math.sin(Math.PI * Math.min(1, t * 1.05)), 0.9);
+    pts.push(new THREE.Vector2(base * bulge, (t - 0.5) * length));
+  }
+  return new THREE.LatheGeometry(pts, 28);
+}
+
 export function buildAircraftModel(
   spec: AircraftSpec,
   pfdTexture: THREE.Texture,
@@ -330,29 +395,36 @@ export function buildAircraftModel(
 
   const primaryMat = new THREE.MeshPhysicalMaterial({
     color: spec.primaryColor,
-    roughness: 0.34,
-    metalness: spec.id === 'falcon' ? 0.52 : 0.22,
-    clearcoat: spec.id === 'falcon' ? 0.25 : 0.75,
-    clearcoatRoughness: 0.18,
+    roughness: 0.58,
+    metalness: (spec.base ?? spec.id) === 'falcon' ? 0.3 : 0.08,
+    clearcoat: (spec.base ?? spec.id) === 'falcon' ? 0.08 : 0.22,
+    clearcoatRoughness: 0.45,
+    envMapIntensity: 0.5,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: spec.accentColor,
-    roughness: 0.38,
-    metalness: 0.32,
+    roughness: 0.6,
+    metalness: 0.15,
+    envMapIntensity: 0.5,
   });
   const darkMetalMat = new THREE.MeshStandardMaterial({
     color: 0x1e293b,
-    roughness: 0.45,
-    metalness: 0.78,
+    roughness: 0.62,
+    metalness: 0.45,
+    envMapIntensity: 0.5,
   });
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0x0ea5e9,
-    roughness: 0.08,
-    metalness: 0.1,
+    roughness: 0.25,
+    metalness: 0.05,
     transparent: true,
     opacity: 0.42,
-    clearcoat: 1.0,
+    clearcoat: 0.3,
+    envMapIntensity: 0.4,
   });
+
+  addAirframeDetail(primaryMat, 1.0, 0.3);
+  addAirframeDetail(accentMat, 1.2, 0.18);
 
   const propellers: THREE.Object3D[] = [];
   const flapsMeshes: THREE.Object3D[] = [];
@@ -366,14 +438,14 @@ export function buildAircraftModel(
   let customExteriorHolder: THREE.Group | undefined;
   let customFallbackGroup: THREE.Group | undefined;
 
-  if (spec.id === 'custom') {
+  if ((spec.base ?? spec.id) === 'custom') {
     customExteriorHolder = new THREE.Group();
     cockpitHiddenMeshes.push(customExteriorHolder);
     exteriorGroup.add(customExteriorHolder);
 
     // Sleek procedural sport-jet placeholder shown until a user .GLB/.GLTF is loaded
     customFallbackGroup = new THREE.Group();
-    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.72, 7.6, 18), primaryMat);
+    const fuselage = new THREE.Mesh(fuselageGeo(0.55, 0.72, 7.6), primaryMat);
     fuselage.rotation.x = Math.PI / 2;
     fuselage.castShadow = true;
     const nose = new THREE.Mesh(new THREE.ConeGeometry(0.55, 2.4, 18), accentMat);
@@ -405,8 +477,8 @@ export function buildAircraftModel(
       0.26,
     );
     exteriorGroup.add(gearGroup);
-  } else if (spec.id === 'skyhawk') {
-    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.62, 4.4, 16), primaryMat);
+  } else if ((spec.base ?? spec.id) === 'skyhawk') {
+    const fuselage = new THREE.Mesh(fuselageGeo(0.45, 0.62, 4.4), primaryMat);
     fuselage.rotation.x = Math.PI / 2;
     fuselage.castShadow = true;
     cockpitHiddenMeshes.push(fuselage);
@@ -485,8 +557,8 @@ export function buildAircraftModel(
       0.24,
     );
     exteriorGroup.add(gearGroup);
-  } else if (spec.id === 'baron') {
-    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.74, 5.8, 18), primaryMat);
+  } else if ((spec.base ?? spec.id) === 'baron') {
+    const fuselage = new THREE.Mesh(fuselageGeo(0.55, 0.74, 5.8), primaryMat);
     fuselage.rotation.x = Math.PI / 2;
     fuselage.castShadow = true;
     cockpitHiddenMeshes.push(fuselage);
@@ -564,8 +636,8 @@ export function buildAircraftModel(
       0.28,
     );
     exteriorGroup.add(gearGroup);
-  } else if (spec.id === 'falcon') {
-    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.78, 8.2, 18), primaryMat);
+  } else if ((spec.base ?? spec.id) === 'falcon') {
+    const fuselage = new THREE.Mesh(fuselageGeo(0.62, 0.78, 8.2), primaryMat);
     fuselage.rotation.x = Math.PI / 2;
     fuselage.castShadow = true;
     cockpitHiddenMeshes.push(fuselage);
@@ -663,7 +735,7 @@ export function buildAircraftModel(
     );
     exteriorGroup.add(gearGroup);
   } else {
-    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(1.35, 1.35, 13.5, 22), primaryMat);
+    const fuselage = new THREE.Mesh(fuselageGeo(1.35, 1.35, 13.5), primaryMat);
     fuselage.rotation.x = Math.PI / 2;
     fuselage.castShadow = true;
     cockpitHiddenMeshes.push(fuselage);
@@ -758,9 +830,9 @@ export function buildAircraftModel(
   }
 
   // Wingtip navigation lights (Red Port, Green Starboard) + Tail Strobe
-  const wingSpanX = spec.id === 'airliner' ? 12.6 : spec.id === 'baron' ? 6.2 : 5.2;
-  const wingZ = spec.id === 'airliner' ? 2.4 : spec.id === 'falcon' ? 1.8 : 0.2;
-  const wingY = spec.id === 'skyhawk' ? 0.72 : spec.id === 'airliner' ? 0.4 : -0.1;
+  const wingSpanX = (spec.base ?? spec.id) === 'airliner' ? 12.6 : (spec.base ?? spec.id) === 'baron' ? 6.2 : 5.2;
+  const wingZ = (spec.base ?? spec.id) === 'airliner' ? 2.4 : (spec.base ?? spec.id) === 'falcon' ? 1.8 : 0.2;
+  const wingY = (spec.base ?? spec.id) === 'skyhawk' ? 0.72 : (spec.base ?? spec.id) === 'airliner' ? 0.4 : -0.1;
 
   const portLight = new THREE.Mesh(
     new THREE.SphereGeometry(0.12, 8, 8),
@@ -777,17 +849,17 @@ export function buildAircraftModel(
     new THREE.SphereGeometry(0.14, 8, 8),
     new THREE.MeshBasicMaterial({ color: 0xffffff }),
   );
-  strobeLight.position.set(0, spec.id === 'airliner' ? 3.8 : 1.7, spec.id === 'airliner' ? 8.5 : 4.3);
+  strobeLight.position.set(0, (spec.base ?? spec.id) === 'airliner' ? 3.8 : 1.7, (spec.base ?? spec.id) === 'airliner' ? 8.5 : 4.3);
   exteriorGroup.add(portLight, stbdLight, strobeLight);
 
   // Nose Landing Light (SpotLight pointing down-forward when gear is down at dusk/night)
   const landingLight = new THREE.SpotLight(0xfffbeb, 0, 260, Math.PI / 7, 0.55, 1.3);
-  landingLight.position.set(0, -0.35, spec.id === 'airliner' ? -6.5 : -2.6);
+  landingLight.position.set(0, -0.35, (spec.base ?? spec.id) === 'airliner' ? -6.5 : -2.6);
   landingLight.target.position.set(0, -18, -95);
   root.add(landingLight, landingLight.target);
 
   // Soft ground contact shadow plane
-  const shadowSize = spec.id === 'airliner' ? 22 : 11;
+  const shadowSize = (spec.base ?? spec.id) === 'airliner' ? 22 : 11;
   const contactShadow = new THREE.Mesh(
     new THREE.PlaneGeometry(shadowSize, shadowSize),
     new THREE.MeshBasicMaterial({
@@ -805,7 +877,7 @@ export function buildAircraftModel(
     spec,
     pfdTexture,
     navTexture,
-    spec.id === 'falcon',
+    (spec.base ?? spec.id) === 'falcon',
   );
   cockpitGroup.visible = false;
   root.add(cockpitGroup);

@@ -79,8 +79,10 @@ export function createSkyscraperTextures(maxAnisotropy: number): {
   map: THREE.CanvasTexture;
   emissiveMap: THREE.CanvasTexture;
 } {
-  const w = 256;
-  const h = 512;
+  // One tile = 6 window bays x 16 floors. world.ts maps it at a fixed real-world size
+  // (24 m x 60 m) so windows keep their proportions on every building.
+  const w = 512;
+  const h = 1024;
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = w;
   colorCanvas.height = h;
@@ -91,36 +93,71 @@ export function createSkyscraperTextures(maxAnisotropy: number): {
   emCanvas.height = h;
   const eCtx = emCanvas.getContext('2d')!;
 
-  // Concrete/steel architectural mullions base
-  cCtx.fillStyle = '#334155';
+  // Concrete facade with subtle weathering
+  cCtx.fillStyle = '#7b8594';
   cCtx.fillRect(0, 0, w, h);
-
+  for (let i = 0; i < 2600; i++) {
+    const g = 110 + Math.random() * 50;
+    cCtx.fillStyle = `rgba(${g},${g + 4},${g + 12},0.10)`;
+    cCtx.fillRect(Math.random() * w, Math.random() * h, 2 + Math.random() * 10, 2 + Math.random() * 14);
+  }
   eCtx.fillStyle = '#000000';
   eCtx.fillRect(0, 0, w, h);
 
-  const cols = 8;
-  const rows = 24;
+  const cols = 6;
+  const rows = 16;
   const cellW = w / cols;
   const cellH = h / rows;
 
   for (let r = 0; r < rows; r++) {
-    // Mechanical / structural floor band every 8 floors
-    const isMech = r % 8 === 0;
+    const isMech = r % 16 === 0;
     for (let c = 0; c < cols; c++) {
-      const wx = c * cellW + 4;
-      const wy = r * cellH + 3;
-      const ww = cellW - 8;
-      const wh = cellH - 6;
+      const wx = c * cellW + 7;
+      const wy = r * cellH + 9;
+      const ww = cellW - 14;
+      const wh = cellH - 20;
 
       if (isMech) {
-        cCtx.fillStyle = '#1e293b';
-        cCtx.fillRect(wx, wy, ww, wh);
+        // Louvred mechanical band
+        cCtx.fillStyle = '#3b4350';
+        cCtx.fillRect(c * cellW, r * cellH + 4, cellW, cellH - 8);
+        cCtx.fillStyle = 'rgba(0,0,0,0.35)';
+        for (let ly = 0; ly < cellH - 8; ly += 5) cCtx.fillRect(c * cellW, r * cellH + 4 + ly, cellW, 1.5);
         continue;
       }
 
-      const glassTone = 140 + Math.floor(Math.random() * 45);
-      cCtx.fillStyle = `rgb(${Math.floor(glassTone * 0.55)}, ${Math.floor(glassTone * 0.72)}, ${glassTone})`;
+      // Window recess shadow (under the lintel)
+      cCtx.fillStyle = 'rgba(0,0,0,0.35)';
+      cCtx.fillRect(wx - 2, wy - 2, ww + 4, wh + 4);
+
+      // Glass: sky-reflection gradient, darker toward the sill
+      const tone = 0.75 + Math.random() * 0.25;
+      const grad = cCtx.createLinearGradient(0, wy, 0, wy + wh);
+      grad.addColorStop(0, `rgb(${Math.floor(150 * tone)},${Math.floor(185 * tone)},${Math.floor(215 * tone)})`);
+      grad.addColorStop(1, `rgb(${Math.floor(55 * tone)},${Math.floor(78 * tone)},${Math.floor(105 * tone)})`);
+      cCtx.fillStyle = grad;
       cCtx.fillRect(wx, wy, ww, wh);
+
+      // Mullion + diagonal glint
+      cCtx.fillStyle = 'rgba(30,38,50,0.8)';
+      cCtx.fillRect(wx + ww / 2 - 1, wy, 2, wh);
+      cCtx.fillStyle = 'rgba(255,255,255,0.12)';
+      cCtx.beginPath();
+      cCtx.moveTo(wx, wy + wh * 0.55);
+      cCtx.lineTo(wx + ww * 0.45, wy);
+      cCtx.lineTo(wx + ww * 0.7, wy);
+      cCtx.lineTo(wx, wy + wh * 0.85);
+      cCtx.fill();
+
+      // Occasional drawn blind
+      if (Math.random() > 0.8) {
+        cCtx.fillStyle = 'rgba(226,220,205,0.75)';
+        cCtx.fillRect(wx, wy, ww, wh * (0.3 + Math.random() * 0.5));
+      }
+
+      // Sill highlight
+      cCtx.fillStyle = 'rgba(255,255,255,0.22)';
+      cCtx.fillRect(wx - 2, wy + wh + 2, ww + 4, 2);
 
       // Lit office window mask for night/dusk
       const litRoll = Math.random();

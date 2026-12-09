@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { AIRCRAFT_BY_ID } from '../data/aircraft';
 import { SCENE_BY_ID } from '../data/scenes';
 import { WEATHER_BY_ID } from '../data/weather';
@@ -19,6 +24,9 @@ import {
 } from '../types/flight';
 import { buildAircraftModel, BuiltAircraftRig } from '../sim/aircraftModels';
 import { createAiTrafficSystem } from '../sim/aiTraffic';
+import { applyModelRegistry } from '../sim/modelRegistry';
+import { createDestructionSystem, CrashKind } from '../sim/destruction';
+import { createCombatSystem } from '../sim/combat';
 import { FlightAudioEngine } from '../sim/audio';
 import { disposeObject3D, loadCustomGlbModel } from '../sim/customGlbLoader';
 import {
@@ -35,7 +43,7 @@ import {
   createTerrainDetailTexture,
 } from '../sim/textures';
 import { createWeatherSystem } from '../sim/weatherEffects';
-import { buildFlightWorld, DEST_AIRPORT_POS, getTerrainHeight } from '../sim/world';
+import { buildFlightWorld, DEST_AIRPORT_POS, getTerrainHeight, getWaterLevel } from '../sim/world';
 
 interface FlightViewportProps {
   aircraftId: AircraftId;
@@ -185,6 +193,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
     customLoadedUrl: string | null;
     smoothInput: FlightControlInput;
     prevNonce: number;
+    resetCrashFx: () => void;
   } | null>(null);
 
   useEffect(() => {
@@ -207,6 +216,9 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       sim.prevNonce = spawnTrigger.nonce;
       sim.physics = createInitialFlightState(spec, spawnTrigger.location);
       sim.resetRace(spec);
+      sim.resetCrashFx();
+      const respawnRig = sim.rigs[aircraftId];
+      if (respawnRig) respawnRig.root.visible = true;
       sim.smoothCameraPos.copy(sim.physics.position).add(new THREE.Vector3(0, 6, 18));
       sim.smoothCameraLook.copy(sim.physics.position);
       sim.smoothCameraUp.set(0, 1, 0);
@@ -337,9 +349,31 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
     scene.fog = new THREE.FogExp2('#bfdbfe', 0.00014);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    let envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
-    pmremGenerator.dispose();
+    let envBase = 0.32; // RoomEnvironment is very bright; keep reflections subtle
+    scene.environmentIntensity = envBase;
+    // Upgrade to a real CC0 sky HDRI (Poly Haven) for natural reflections; fallback stays if it can't load
+    new RGBELoader().load(
+      '/env/sky_1k.hdr',
+      (hdr) => {
+        if (disposedEarly) {
+          hdr.dispose();
+          pmremGenerator.dispose();
+          return;
+        }
+        hdr.mapping = THREE.EquirectangularReflectionMapping;
+        const skyEnv = pmremGenerator.fromEquirectangular(hdr).texture;
+        hdr.dispose();
+        pmremGenerator.dispose();
+        envTex.dispose();
+        envTex = skyEnv;
+        scene.environment = skyEnv;
+        envBase = 0.7;
+      },
+      undefined,
+      () => pmremGenerator.dispose(),
+    );
 
     const camera = new THREE.PerspectiveCamera(
       64,
@@ -381,9 +415,78 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
 
     const weatherSystem = createWeatherSystem(scene, cloudSpriteTex);
     const aiTraffic = createAiTrafficSystem(scene);
+    const destruction = createDestructionSystem(scene, (x, z) =>
+      getTerrainHeight(x, z, propsRef.current.sceneId),
+    );
+    const airFx = createDestructionSystem(scene, (x, z) => getTerrainHeight(x, z, propsRef.current.sceneId));
+    const combat = createCombatSystem(scene, airFx);
+    let prevMissileKey = false;
+    let prevFlareKey = false;
+    let lastHitSound = 0;
+    let crashClock = 0; // real seconds since the fatal impact
+    let fxTime = 0; // slow-motion-scaled seconds since the fatal impact
+    let pendingDemolish: { idx: number; at: number; box: { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number } } | null = null;
+    let crashOrbit = 0;
+    // Simple autopilot: holds heading + altitude, wings level. Any manual stick input disengages it.
+    const ap = { on: false, hdg: 0, alt: 0 };
+    let lastTel: FlightTelemetry | null = null;
+    const toggleAutopilot = () => {
+      if (ap.on) {
+        ap.on = false;
+      } else if (lastTel && !lastTel.onGround && !lastTel.crashed && lastTel.aglFt > 150) {
+        ap.on = true;
+        ap.hdg = lastTel.headingDeg;
+        ap.alt = lastTel.altitudeFt;
+      }
+    };
+    let orbitOffset = 0;
+    let orbitOffsetTarget = 0;
+    let orbitCheckT = 0;
+    // Does the segment a→b pass through any solid structure? (slab test, stops just short of b)
+    const segmentBlocked = (ax: number, ay: number, az: number, bx: number, by: number, bz: number, sceneKey: string) => {
+      const k = 0.93;
+      const ex = ax + (bx - ax) * k;
+      const ey = ay + (by - ay) * k;
+      const ez = az + (bz - az) * k;
+      const dx = ex - ax;
+      const dy = ey - ay;
+      const dz = ez - az;
+      for (const c of world.colliders) {
+        if (c.sceneId !== 'shared' && c.sceneId !== sceneKey) continue;
+        let t0 = 0;
+        let t1 = 1;
+        const axes: Array<[number, number, number, number]> = [
+          [ax, dx, c.minX, c.maxX],
+          [ay, dy, c.minY, c.maxY],
+          [az, dz, c.minZ, c.maxZ],
+        ];
+        let hit = true;
+        for (const [o, d, lo, hi] of axes) {
+          if (Math.abs(d) < 1e-6) {
+            if (o < lo || o > hi) {
+              hit = false;
+              break;
+            }
+          } else {
+            let ta = (lo - o) / d;
+            let tb = (hi - o) / d;
+            if (ta > tb) [ta, tb] = [tb, ta];
+            t0 = Math.max(t0, ta);
+            t1 = Math.min(t1, tb);
+            if (t0 > t1) {
+              hit = false;
+              break;
+            }
+          }
+        }
+        if (hit) return true;
+      }
+      return false;
+    };
+    const _focusTarget = new THREE.Vector3();
 
     const rigs: Partial<Record<AircraftId, BuiltAircraftRig>> = {};
-    (['skyhawk', 'baron', 'falcon', 'airliner', 'custom'] as AircraftId[]).forEach((id) => {
+    (['skyhawk', 'baron', 'falcon', 'airliner', 'cyberjet', 'custom'] as AircraftId[]).forEach((id) => {
       const spec = AIRCRAFT_BY_ID[id];
       const rig = buildAircraftModel(
         spec,
@@ -399,6 +502,29 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
+
+    // Post-processing: MSAA HDR target + subtle bloom (sun glare, runway/strobe lights) + tone mapping
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    if (!isSoftwareGl) {
+      const target = new THREE.WebGLRenderTarget(container.clientWidth, container.clientHeight, {
+        type: THREE.HalfFloatType,
+        samples: 4,
+      });
+      composer = new EffectComposer(renderer, target);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(container.clientWidth, container.clientHeight),
+        0.15,
+        0.5,
+        1.7,
+      );
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    }
+
+    let disposedEarly = false;
+    applyModelRegistry(rigs, () => disposedEarly || disposed).catch(() => undefined);
 
     const initialSpec = AIRCRAFT_BY_ID[propsRef.current.aircraftId];
     const initialPhysics = createInitialFlightState(initialSpec, spawnTrigger.location);
@@ -441,7 +567,68 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         brakes: propsRef.current.brakes,
       },
       prevNonce: spawnTrigger.nonce,
+      resetCrashFx: () => {
+        destruction.reset();
+        world.restoreAll();
+        pendingDemolish = null;
+        crashClock = 0;
+        fxTime = 0;
+        combat.reset();
+        airFx.reset();
+      },
     };
+
+    if (import.meta.env.DEV) {
+      // Dev-only test hook: aim the plane at a skyscraper / the ground at speed
+      (window as unknown as Record<string, unknown>).__aero = {
+        dbg: () => ({ crashClock, fxTime, pending: pendingDemolish ? pendingDemolish.idx : null, crashed: simRef.current?.physics.crashed, active: destruction.isActive() }),
+        tel: () => lastTel && { roll: lastTel.rollDeg, pitch: lastTel.pitchDeg, hdg: lastTel.headingDeg, alt: lastTel.altitudeFt, vs: lastTel.verticalSpeedFpm, ap: lastTel.autopilotOn, fuel: lastTel.fuelPct, spd: lastTel.airspeedKts, combat: lastTel.combat && { w: lastTel.combat.wave, e: lastTel.combat.enemiesLeft, k: lastTel.combat.kills, hp: lastTel.hullHealth, lock: lastTel.combat.lock, won: lastTel.combat.won }, crashed: lastTel.crashed, why: simRef.current?.physics.crashReason, onG: lastTel.onGround, agl: lastTel.aglFt, pit: lastTel.pitchDeg },
+        land: (alt = 45, z = 1500) => {
+          const sim = simRef.current;
+          if (!sim) return;
+          const v = AIRCRAFT_BY_ID[propsRef.current.aircraftId].stallSpeedMs * 1.42;
+          sim.physics.onGround = false;
+          sim.physics.position.set(0, alt, z);
+          sim.physics.velocity.set(0, -v * 0.05, -v);
+          sim.physics.quaternion.identity();
+          sim.throttle = 0.4;
+        },
+        cruise: (alt = 500, z = 400, x = 0) => {
+          const sim = simRef.current;
+          if (!sim) return;
+          sim.physics.onGround = false;
+          sim.physics.position.set(x, alt, z);
+          sim.physics.velocity.set(0, 0, -60);
+          sim.physics.quaternion.setFromEuler(new THREE.Euler(0.12, 0.3, -0.5, 'YXZ'));
+          sim.throttle = 0.7;
+        },
+        info: () => {
+          return world.colliders
+            .filter((k) => k.destructible && k.maxY < (k.origMaxY ?? k.maxY))
+            .map((k) => ({ label: k.label, height: (k.origMaxY ?? 0) - k.minY, nowHeight: k.maxY - k.minY, destroyed: !!k.destroyed }));
+        },
+        ram: (target: 'building' | 'ground' | 'water' = 'building') => {
+          const sim = simRef.current;
+          if (!sim) return;
+          sim.physics.onGround = false;
+          sim.physics.quaternion.identity();
+          if (target === 'building') {
+            const c = world.colliders.find((k) => k.label === 'Downtown Skyscraper' && k.sceneId === 'city');
+            if (!c) return;
+            sim.physics.position.set((c.minX + c.maxX) / 2, c.minY + (c.maxY - c.minY) * 0.6, c.maxZ + 140);
+            sim.physics.velocity.set(0, 0, -75);
+          } else if (target === 'ground') {
+            sim.physics.position.set(900, 45, 1400);
+            sim.physics.velocity.set(0, -40, -60);
+            sim.physics.quaternion.setFromEuler(new THREE.Euler(-0.5, 0, 0));
+          } else {
+            sim.physics.position.set(-1200, 40, -300);
+            sim.physics.velocity.set(0, -35, -55);
+            sim.physics.quaternion.setFromEuler(new THREE.Euler(-0.5, 0, 0));
+          }
+        },
+      };
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type === 'text')) {
@@ -466,6 +653,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         simRef.current.throttle = nextThr;
         propsRef.current.onThrottleChange(nextThr);
       }
+      if (code === 'KeyT' && !e.repeat) toggleAutopilot();
       if (code === 'KeyG' && !e.repeat) propsRef.current.onToggleGear();
       if (code === 'KeyF' && !e.repeat) propsRef.current.onCycleFlaps();
       if (code === 'KeyB' && !e.repeat) propsRef.current.onToggleBrakes();
@@ -560,6 +748,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      composer?.setSize(w, h);
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -598,11 +787,58 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       frameId = window.setTimeout(poll, 5);
     }
 
+    const handleFatal = (
+      spec: (typeof AIRCRAFT_BY_ID)[AircraftId],
+      curProps: typeof propsRef.current,
+      reason: string,
+      colliderIdx?: number,
+    ) => {
+      const sim = simRef.current;
+      if (!sim) return;
+      const pos = sim.physics.position;
+      const groundY = getTerrainHeight(pos.x, pos.z, curProps.sceneId);
+      const coll = colliderIdx !== undefined ? world.colliders[colliderIdx] : undefined;
+      let kind: CrashKind = /water/i.test(reason) ? 'water' : 'ground';
+      if (coll?.destructible) kind = 'building';
+      else if (kind === 'ground' && pos.y - groundY > 12) kind = 'air';
+      sim.audio.playExplosion(spec.id === 'airliner' ? 1.5 : 1, kind === 'water');
+      destruction.trigger({
+        position: pos.clone(),
+        velocity: sim.physics.velocity.clone(),
+        kind,
+        scale: spec.id === 'airliner' ? 1.8 : spec.id === 'baron' ? 1.15 : 1,
+        primary: spec.primaryColor,
+        accent: spec.accentColor,
+        groundY: kind === 'water' ? Math.max(groundY, getWaterLevel(curProps.sceneId)) : groundY,
+        box: coll
+          ? { minX: coll.minX, maxX: coll.maxX, minY: coll.minY, maxY: coll.origMaxY ?? coll.maxY, minZ: coll.minZ, maxZ: coll.maxZ }
+          : undefined,
+      });
+      crashClock = 0;
+      fxTime = 0;
+      crashOrbit = Math.atan2(camera.position.x - pos.x, camera.position.z - pos.z);
+      orbitOffset = 0;
+      orbitOffsetTarget = 0;
+      orbitCheckT = 0;
+      if (coll?.destructible && colliderIdx !== undefined) {
+        pendingDemolish = {
+          idx: colliderIdx,
+          at: 1.1,
+          box: { minX: coll.minX, maxX: coll.maxX, minY: coll.minY, maxY: coll.origMaxY ?? coll.maxY, minZ: coll.minZ, maxZ: coll.maxZ },
+        };
+      }
+    };
+
+    let smoothedDt = 1 / 60;
     function tick() {
       if (disposed) return;
       const now = performance.now();
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      // Clamp spikes, then low-pass the frame delta so vsync jitter (16.6/33ms alternation)
+      // doesn't show up as micro-stutter in physics and camera.
+      const rawDt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
+      smoothedDt = rawDt > smoothedDt * 2.5 ? rawDt : smoothedDt + (rawDt - smoothedDt) * 0.2;
+      const dt = Math.min(0.05, smoothedDt);
 
       const sim = simRef.current;
       const curProps = propsRef.current;
@@ -633,6 +869,22 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         if (Math.abs(onVirtualControlRef.current.pitch) > 0.02) rawPitch = onVirtualControlRef.current.pitch;
         if (Math.abs(onVirtualControlRef.current.roll) > 0.02) rawRoll = onVirtualControlRef.current.roll;
         if (Math.abs(onVirtualControlRef.current.yaw) > 0.02) rawYaw = onVirtualControlRef.current.yaw;
+      }
+
+      if (ap.on) {
+        const t = lastTel;
+        const manual = Math.abs(rawPitch) > 0.05 || Math.abs(rawRoll) > 0.05;
+        if (!t || manual || t.onGround || t.crashed || t.isStalling) {
+          ap.on = false;
+        } else {
+          const hdgErr = ((ap.hdg - t.headingDeg + 540) % 360) - 180;
+          const wantRoll = THREE.MathUtils.clamp(hdgErr * 0.9, -22, 22);
+          rawRoll = THREE.MathUtils.clamp((wantRoll - t.rollDeg) * 0.05, -0.6, 0.6);
+          const wantVs = THREE.MathUtils.clamp((ap.alt - t.altitudeFt) * 0.8, -700, 700);
+          const wantPitch = THREE.MathUtils.clamp((wantVs - t.verticalSpeedFpm) * 0.006, -7, 9);
+          const pitchCmd = THREE.MathUtils.clamp((wantPitch - t.pitchDeg) * 0.12, -0.6, 0.6);
+          rawPitch = curProps.invertPitch ? -pitchCmd : pitchCmd;
+        }
       }
 
       let throttleChanged = false;
@@ -680,6 +932,61 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         curProps.sceneId,
       );
 
+      // Dogfight: enemy fighters, guns, missiles
+      const dogfight = curProps.flightMode === 'dogfight';
+      const missileKey = sim.keys.has('KeyZ');
+      const fireMissile = missileKey && !prevMissileKey;
+      prevMissileKey = missileKey;
+      const flareKey = sim.keys.has('KeyL');
+      const dropFlare = flareKey && !prevFlareKey;
+      prevFlareKey = flareKey;
+      const combatOut = combat.update(simDt, {
+        enabled: dogfight,
+        active: !sim.physics.crashed,
+        pos: sim.physics.position,
+        quat: sim.physics.quaternion,
+        vel: sim.physics.velocity,
+        fireGun: sim.keys.has('KeyX'),
+        fireMissile,
+        dropFlare,
+        terrain: (x, z) => getTerrainHeight(x, z, curProps.sceneId),
+      });
+      airFx.update(simDt);
+      if (dogfight) aiSnapshots.push(...combat.getSnapshots());
+      for (const ev of combatOut.events) {
+        if (ev === 'gun') sim.audio.playGun();
+        else if (ev === 'missile') sim.audio.playMissile();
+        else if (ev === 'kill') sim.audio.playExplosion(0.6, false);
+        else if (ev === 'flare') sim.audio.playGun();
+        else if (ev === 'decoy') sim.audio.playExplosion(0.4, false);
+        else if (ev === 'missile_hit') {
+          sim.audio.playExplosion(0.8, false);
+          sim.impactShake = Math.max(sim.impactShake, 1.2);
+        }
+        else if (ev === 'hit') {
+          sim.impactShake = Math.max(sim.impactShake, 0.3);
+          if (elapsed - lastHitSound > 0.3) {
+            lastHitSound = elapsed;
+            sim.audio.playImpact(false);
+          }
+        }
+      }
+      if (combatOut.repair && !sim.physics.crashed) {
+        sim.physics.hullHealth = Math.min(100, sim.physics.hullHealth + combatOut.repair);
+      }
+      if (combatOut.playerDamage > 0 && !sim.physics.crashed) {
+        sim.physics.hullHealth = Math.max(0, sim.physics.hullHealth - combatOut.playerDamage);
+        sim.physics.lastDamageReason = combatOut.events.includes('missile_hit') ? 'Enemy missile hit' : 'Enemy cannon fire';
+        sim.physics.damageTimestamp = Date.now();
+        if (sim.physics.hullHealth <= 0) {
+          sim.physics.crashed = true;
+          sim.physics.crashReason = combatOut.events.includes('missile_hit') ? 'Shot down by an enemy missile.' : 'Shot down by an enemy fighter.';
+          sim.impactShake = 2.0;
+          sim.audio.playImpact(true);
+          handleFatal(spec, curProps, sim.physics.crashReason);
+        }
+      }
+
       const activeScene = SCENE_BY_ID[curProps.sceneId];
       const telemetry = stepFlightPhysics(
         sim.physics,
@@ -698,9 +1005,12 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
           sim.audio.playTouchdown();
           curProps.onTouchdown(evalRes);
         },
-        (fatal) => {
-          sim.impactShake = fatal ? 1.5 : 0.8;
+        (fatal, reason, colliderIdx) => {
+          sim.impactShake = fatal ? 2.0 : 0.8;
           sim.audio.playImpact(fatal);
+          if (!fatal) return;
+
+          handleFatal(spec, curProps, reason, colliderIdx);
         },
         () => {
           sim.audio.playWaypointChime();
@@ -711,6 +1021,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       if (rig) {
         rig.root.position.copy(sim.physics.position);
         rig.root.quaternion.copy(sim.physics.quaternion);
+        // The airframe is gone once it has exploded
+        rig.root.visible = !sim.physics.crashed;
 
         const isCockpit = curProps.cameraView === 'cockpit';
         rig.cockpitGroup.visible = isCockpit;
@@ -733,7 +1045,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
           abMat.opacity = 0.45 + nextThrottle * 0.4;
         }
 
-        const hasCustomGlb = curProps.aircraftId === 'custom' && sim.customLoadedGroup !== null;
+        const hasCustomGlb =
+          (curProps.aircraftId === 'custom' && sim.customLoadedGroup !== null) || !!rig.glbOverride;
         rig.gearGroup.visible = !hasCustomGlb && sim.physics.gearAnim > 0.08;
         rig.gearGroup.scale.y = Math.max(0.01, sim.physics.gearAnim);
 
@@ -779,7 +1092,72 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       _worldRight.set(1, 0, 0).applyQuaternion(sim.physics.quaternion).normalize();
       _worldUp.set(0, 1, 0).applyQuaternion(sim.physics.quaternion).normalize();
 
-      if (curProps.cameraView === 'cockpit') {
+      // Crash aftermath: slow-motion, then a cinematic orbit around the burning wreck
+      const focus = sim.physics.crashed ? destruction.getFocus() : null;
+      if (sim.physics.crashed) {
+        const realDt = curProps.paused ? 0 : dt;
+        crashClock += realDt;
+        const slow = crashClock < 0.5 ? 0.18 : THREE.MathUtils.lerp(0.18, 1, Math.min(1, (crashClock - 0.5) / 1.6));
+        const boost = import.meta.env.DEV ? (((window as unknown as { __aero?: { boost?: number } }).__aero?.boost) ?? 1) : 1;
+        const fxDt = realDt * slow * boost;
+        fxTime += fxDt;
+        if (pendingDemolish && fxTime >= pendingDemolish.at) {
+          const dur = world.demolish(pendingDemolish.idx);
+          if (dur > 0) destruction.startCollapse(pendingDemolish.box, dur);
+          pendingDemolish = null;
+        }
+        world.updateDemolition(fxDt);
+        destruction.update(fxDt);
+      }
+
+      if (focus) {
+        crashOrbit += dt * 0.12;
+        orbitCheckT -= dt;
+        const camDistTmp = focus.kind === 'building' ? Math.max(110, focus.radius * 2.6) : Math.max(60, focus.radius * 1.9);
+        if (orbitCheckT <= 0) {
+          orbitCheckT = 0.5;
+          const lookYTmp = focus.kind === 'building' ? focus.center.y - Math.min(20, focus.radius * 0.25) : focus.center.y + 4;
+          const camYTmp = Math.max(lookYTmp + camDistTmp * (focus.kind === 'building' ? 0.55 : 0.22), focus.groundY + 12);
+          const offsets = [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6, 2.0, -2.0, 2.5, -2.5, Math.PI];
+          orbitOffsetTarget = orbitOffset;
+          for (const off of [orbitOffset, ...offsets]) {
+            const a = crashOrbit + off;
+            if (
+              !segmentBlocked(
+                focus.center.x + Math.sin(a) * camDistTmp,
+                camYTmp,
+                focus.center.z + Math.cos(a) * camDistTmp,
+                focus.center.x,
+                lookYTmp,
+                focus.center.z,
+                curProps.sceneId,
+              )
+            ) {
+              orbitOffsetTarget = off;
+              break;
+            }
+          }
+        }
+        orbitOffset += (orbitOffsetTarget - orbitOffset) * (1 - Math.exp(-1.4 * dt));
+        const dist = camDistTmp;
+        const lookY = focus.kind === 'building' ? focus.center.y - Math.min(20, focus.radius * 0.25) : focus.center.y + 4;
+        _focusTarget.set(
+          focus.center.x + Math.sin(crashOrbit + orbitOffset) * dist,
+          Math.max(lookY + dist * (focus.kind === 'building' ? 0.55 : 0.22), focus.groundY + 12),
+          focus.center.z + Math.cos(crashOrbit + orbitOffset) * dist,
+        );
+        sim.smoothCameraPos.lerp(_focusTarget, 1 - Math.exp(-1.6 * dt));
+        sim.smoothCameraLook.lerp(_camLookTarget.set(focus.center.x, lookY, focus.center.z), 1 - Math.exp(-4 * dt));
+        const camGround = getTerrainHeight(sim.smoothCameraPos.x, sim.smoothCameraPos.z, curProps.sceneId) + 2;
+        if (sim.smoothCameraPos.y < camGround) sim.smoothCameraPos.y = camGround;
+        camera.position.copy(sim.smoothCameraPos);
+        camera.up.set(0, 1, 0);
+        camera.lookAt(sim.smoothCameraLook);
+        // quick FOV punch on impact that relaxes into a wide, filmic shot
+        const punch = crashClock < 0.4 ? 40 : 54;
+        camera.fov = THREE.MathUtils.damp(camera.fov, punch, crashClock < 0.4 ? 20 : 2.5, dt);
+        camera.updateProjectionMatrix();
+      } else if (curProps.cameraView === 'cockpit') {
         if (!sim.isDraggingHeadLook) {
           sim.cockpitHeadYaw = THREE.MathUtils.damp(sim.cockpitHeadYaw, 0, 4.5, dt);
           sim.cockpitHeadPitch = THREE.MathUtils.damp(sim.cockpitHeadPitch, 0, 4.5, dt);
@@ -869,6 +1247,11 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         camera.updateProjectionMatrix();
       }
 
+      // Aerodynamic buffet when stalled in flight
+      if (telemetry.isStalling && !telemetry.onGround && !telemetry.crashed) {
+        sim.impactShake = Math.max(sim.impactShake, 0.1);
+      }
+
       if (sim.impactShake > 0.01) {
         camera.position.x += (Math.random() - 0.5) * sim.impactShake * 0.9;
         camera.position.y += (Math.random() - 0.5) * sim.impactShake * 0.9;
@@ -887,6 +1270,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
         scene,
       );
       sim.nightFactor = weatherOut.nightFactor;
+      // Sky reflections fade with daylight (and dim in heavy weather via the sun/hemi lights)
+      scene.environmentIntensity = envBase * (1 - 0.88 * weatherOut.nightFactor);
 
       world.updateWorldVisuals(
         elapsed,
@@ -908,13 +1293,22 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
 
       sim.audio.update(telemetry, spec, weather, elapsed);
 
-      if (throttleChanged || now - lastHudPush > 42) {
+      telemetry.autopilotOn = ap.on;
+      telemetry.combat = dogfight ? combat.getTelemetry(camera) : undefined;
+      lastTel = telemetry;
+      if (throttleChanged || now - lastHudPush > 50) {
         lastHudPush = now;
         if (throttleChanged) curProps.onThrottleChange(sim.throttle);
         curProps.onTelemetryUpdate(telemetry);
       }
 
-      renderer.render(scene, camera);
+      if (composer) {
+        // Stronger glare at night so lights bloom; barely there in daylight.
+        if (bloomPass) bloomPass.strength = 0.12 + sim.nightFactor * 0.45;
+        composer.render(dt);
+      } else {
+        renderer.render(scene, camera);
+      }
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
     }
@@ -923,6 +1317,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
 
     return () => {
       disposed = true;
+      disposedEarly = true;
+      composer?.dispose();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
 
@@ -939,6 +1335,9 @@ export const FlightViewport: React.FC<FlightViewportProps> = ({
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
       audio.dispose();
+      destruction.dispose();
+      combat.dispose();
+      airFx.dispose();
       envTex.dispose();
       runwayTex.dispose();
       skyscraperTex.map.dispose();

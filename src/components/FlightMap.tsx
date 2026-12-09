@@ -6,6 +6,7 @@ import {
   DEST_AIRPORT_X,
   DEST_AIRPORT_Z,
   getTerrainHeight,
+  getWaterLevel,
 } from '../sim/world';
 
 interface FlightMapProps {
@@ -50,7 +51,7 @@ function renderTerrainChart(sceneId: SceneId, size: number): HTMLCanvasElement {
       let g = 23;
       let b = 42;
 
-      if (h < 0.6) {
+      if (h < getWaterLevel(sceneId) + 0.6) {
         // Water (harbor bay / fjord / canyon river)
         r = 10;
         g = 46;
@@ -67,10 +68,20 @@ function renderTerrainChart(sceneId: SceneId, size: number): HTMLCanvasElement {
           b = Math.round(42 + t * 25);
         }
       } else if (sceneId === 'canyon') {
+        const t = Math.max(0, Math.min(1, (h + 380) / 410));
+        r = Math.round(70 + t * 90);
+        g = Math.round(40 + t * 50);
+        b = Math.round(24 + t * 26);
+      } else if (sceneId === 'island') {
         const t = Math.min(1, h / 260);
-        r = Math.round(84 + t * 86);
-        g = Math.round(44 + t * 42);
-        b = Math.round(24 + t * 22);
+        r = Math.round(46 + t * 40);
+        g = Math.round(96 + t * 20);
+        b = Math.round(48 + t * 14);
+      } else if (sceneId === 'arctic') {
+        const t = Math.min(1, h / 380);
+        r = Math.round(70 + t * 150);
+        g = Math.round(76 + t * 150);
+        b = Math.round(80 + t * 150);
       } else {
         // Alpine
         if (h > 360) {
@@ -277,7 +288,7 @@ export const FlightMap: React.FC<FlightMapProps> = ({
           const ap = worldToNorm(plane.x, plane.z);
           const ax = ap.nx * dim;
           const az = ap.nz * dim;
-          const color = plane.isRacer ? '#fb7185' : '#38bdf8';
+          const color = plane.hostile ? '#ef4444' : plane.isRacer ? '#fb7185' : '#38bdf8';
           return (
             <g key={plane.id} transform={`translate(${ax}, ${az})`}>
               <g transform={`rotate(${plane.headingDeg})`}>

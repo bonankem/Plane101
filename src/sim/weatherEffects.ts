@@ -54,8 +54,12 @@ export function createWeatherSystem(
       void main() {
         vec3 dir = normalize(vWorldDirection);
         float h = clamp(dir.y, 0.0, 1.0);
-        vec3 col = mix(bottomColor, topColor, pow(h, 0.55));
+        vec3 col = mix(bottomColor, topColor, pow(h, 0.5));
+        // atmospheric haze band: the sky washes out toward the horizon, like real scattering
+        float haze = pow(1.0 - h, 5.0);
+        col = mix(col, bottomColor * 1.1 + vec3(0.05), haze * 0.65);
         float sunAmt = max(dot(dir, normalize(sunDir)), 0.0);
+        col += sunColor * pow(sunAmt, 6.0) * 0.12 * sunGlow;
         col += sunColor * pow(sunAmt, 42.0) * 0.5 * sunGlow;
         col += sunColor * smoothstep(0.9986, 0.9996, sunAmt) * 1.35 * sunGlow;
         gl_FragColor = vec4(col, 1.0);
@@ -66,27 +70,101 @@ export function createWeatherSystem(
   const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(12000, 24, 16), skyMat);
   scene.add(skyMesh);
 
-  // 2. Night Starfield Dome (1500 stars centered on camera)
-  const starCount = 1500;
+  // 2. Night starfield: round, soft-cored stars with a realistic magnitude spread, colour
+  // temperatures, twinkle and a faint Milky Way band (not square GL points).
+  const starCount = 4200;
   const starPos = new Float32Array(starCount * 3);
+  const starSize = new Float32Array(starCount);
+  const starColor = new Float32Array(starCount * 3);
+  const starPhase = new Float32Array(starCount);
+  const bandAxis = new THREE.Vector3(0.35, 0.8, 0.5).normalize();
+  const bandU = new THREE.Vector3().crossVectors(bandAxis, new THREE.Vector3(0, 1, 0)).normalize();
+  const bandV = new THREE.Vector3().crossVectors(bandAxis, bandU).normalize();
+  const rnd = (i: number, k: number) => {
+    const x = Math.sin(i * 127.1 + k * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  const tmpDir = new THREE.Vector3();
   for (let i = 0; i < starCount; i++) {
-    const theta = Math.random() * Math.PI * 2;
-    const phi = Math.acos(0.06 + Math.random() * 0.94); // upper hemisphere above horizon
-    const r = 9500;
-    starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-    starPos[i * 3 + 1] = r * Math.cos(phi);
-    starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    const inBand = i < starCount * 0.45;
+    if (inBand) {
+      // great circle around bandAxis, gaussian spread across it
+      const ang = rnd(i, 1) * Math.PI * 2;
+      const spread = (rnd(i, 2) + rnd(i, 3) + rnd(i, 4) - 1.5) * 0.28;
+      tmpDir
+        .copy(bandU).multiplyScalar(Math.cos(ang))
+        .addScaledVector(bandV, Math.sin(ang))
+        .addScaledVector(bandAxis, spread)
+        .normalize();
+      if (tmpDir.y < 0.04) tmpDir.y = -tmpDir.y + 0.05;
+      tmpDir.normalize();
+    } else {
+      const theta = rnd(i, 5) * Math.PI * 2;
+      const phi = Math.acos(0.06 + rnd(i, 6) * 0.94);
+      tmpDir.set(Math.sin(phi) * Math.cos(theta), Math.cos(phi), Math.sin(phi) * Math.sin(theta));
+    }
+    starPos[i * 3] = tmpDir.x * 9500;
+    starPos[i * 3 + 1] = tmpDir.y * 9500;
+    starPos[i * 3 + 2] = tmpDir.z * 9500;
+
+    // magnitude: most stars faint, very few bright
+    const m = Math.pow(rnd(i, 7), 5.5);
+    starSize[i] = inBand ? 1.1 + m * 2.2 : 1.4 + m * 6.5;
+    const temp = rnd(i, 8);
+    const c = temp < 0.18 ? [1.0, 0.82, 0.62] : temp < 0.72 ? [0.92, 0.95, 1.0] : [0.65, 0.78, 1.0];
+    const bright = inBand ? 0.45 + m * 0.6 : 0.6 + m * 0.7;
+    starColor[i * 3] = c[0] * bright;
+    starColor[i * 3 + 1] = c[1] * bright;
+    starColor[i * 3 + 2] = c[2] * bright;
+    starPhase[i] = rnd(i, 9) * 6.2831;
   }
   const starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-  const starMat = new THREE.PointsMaterial({
-    color: 0xe2e8f0,
-    size: 18,
-    sizeAttenuation: false,
+  starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSize, 1));
+  starGeo.setAttribute('aColor', new THREE.BufferAttribute(starColor, 3));
+  starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhase, 1));
+  const starMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uOpacity: { value: 0 },
+      uTime: { value: 0 },
+      uScale: { value: typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1 },
+    },
+    vertexShader: `
+      attribute float aSize;
+      attribute vec3 aColor;
+      attribute float aPhase;
+      uniform float uTime;
+      uniform float uScale;
+      varying vec3 vColor;
+      varying float vBig;
+      void main() {
+        float tw = 0.82 + 0.18 * sin(uTime * (1.3 + aPhase * 0.4) + aPhase * 9.0);
+        vColor = aColor * tw;
+        vBig = smoothstep(4.0, 7.0, aSize);
+        gl_PointSize = aSize * uScale * (0.92 + 0.08 * tw) * 1.6;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uOpacity;
+      varying vec3 vColor;
+      varying float vBig;
+      void main() {
+        vec2 p = gl_PointCoord - 0.5;
+        float d = length(p) * 2.0;
+        if (d > 1.0) discard;
+        float core = exp(-d * d * 14.0);
+        float halo = exp(-d * 4.5) * 0.35;
+        // faint 4-point diffraction spikes on the brightest stars
+        float spike = (exp(-abs(p.x) * 38.0) * exp(-abs(p.y) * 3.2) + exp(-abs(p.y) * 38.0) * exp(-abs(p.x) * 3.2)) * 0.55 * vBig;
+        float a = clamp(core + halo + spike, 0.0, 1.0) * uOpacity;
+        gl_FragColor = vec4(vColor * (0.6 + core), a);
+      }
+    `,
     transparent: true,
-    opacity: 0,
-    fog: false,
     depthWrite: false,
+    fog: false,
+    blending: THREE.AdditiveBlending,
   });
   const starPoints = new THREE.Points(starGeo, starMat);
   starPoints.frustumCulled = false;
@@ -249,8 +327,9 @@ export function createWeatherSystem(
         : timeOfDay === 'dusk' && clearVisibility
           ? 0.25
           : 0;
-    starMat.opacity = THREE.MathUtils.lerp(starMat.opacity, starTargetOpacity, blend);
-    starPoints.visible = starMat.opacity > 0.02;
+    starMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(starMat.uniforms.uOpacity.value as number, starTargetOpacity, blend);
+    starMat.uniforms.uTime.value = elapsed;
+    starPoints.visible = (starMat.uniforms.uOpacity.value as number) > 0.02;
 
     const elevRad = THREE.MathUtils.degToRad(sunElev);
     const azimRad = THREE.MathUtils.degToRad(sunAzim);
